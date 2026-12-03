@@ -1,4 +1,4 @@
-# CPU-Stress Tool (1.3.0)
+# CPU-Stress Tool (1.3.1)
 
 A small and portable CPU stress tool with full user-control over each logical processor.
 
@@ -25,6 +25,10 @@ A small and portable CPU stress tool with full user-control over each logical pr
     - Systems with active thermal monitoring
 
 ## Recent changes:  
+(1.3.1):  
+- The CPU view now draws with the Windows GDI on an off-screen bitmap instead of VB's drawing methods
+  (resizing is about 25% faster; the view looks the same).
+  
 (1.3.0):  
 - Replaces the experimental 1.2.0; this version continues from 1.1.6.
 - New stress loop for CPUs with AVX: only independent multiply/add operations on all four FP pipes.

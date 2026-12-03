@@ -1,6 +1,6 @@
 VERSION 5.00
 Begin VB.UserControl CPUView 
-   AutoRedraw      =   -1  'True
+   AutoRedraw      =   0   'False
    BackColor       =   &H00202020&
    ClientHeight    =   3600
    ClientLeft      =   0
@@ -64,7 +64,46 @@ Private Declare Function PdhAddCounter Lib "pdh.dll" Alias "PdhAddEnglishCounter
 Private Declare Function PdhCollectQueryData Lib "pdh.dll" (ByVal query As Long) As Long
 Private Declare Function PdhGetFormattedCounterValue Lib "pdh.dll" (ByVal Counter As Long, ByVal format As Long, lpdwType As Long, ByRef Value As PDH_FMT_COUNTERVALUE) As Long
 Private Declare Function PdhCloseQuery Lib "pdh.dll" (ByVal query As Long) As Long
-    
+
+'GDI drawing on a memory DC (the control has AutoRedraw = False). Everything is drawn into the memory
+'bitmap and then copied to the window with BitBlt, either the changed bar or the whole view.
+Private Type GDI_SIZE
+  cx As Long
+  cy As Long
+End Type
+
+Private Const SRCCOPY As Long = &HCC0020
+Private Const TRANSPARENT_BK As Long = 1
+Private Const LOGPIXELSY As Long = 90
+Private Const FW_NORMAL As Long = 400
+Private Const FW_BOLD As Long = 700
+Private Const MAX_BRUSHES As Long = 48
+
+Private Declare Function GetDC Lib "user32" (ByVal hWnd As Long) As Long
+Private Declare Function ReleaseDC Lib "user32" (ByVal hWnd As Long, ByVal hDC As Long) As Long
+Private Declare Function FillRect Lib "user32" (ByVal hDC As Long, lpRect As RECT, ByVal hBrush As Long) As Long
+Private Declare Function FrameRect Lib "user32" (ByVal hDC As Long, lpRect As RECT, ByVal hBrush As Long) As Long
+Private Declare Function CreateCompatibleDC Lib "gdi32" (ByVal hDC As Long) As Long
+Private Declare Function CreateCompatibleBitmap Lib "gdi32" (ByVal hDC As Long, ByVal nWidth As Long, ByVal nHeight As Long) As Long
+Private Declare Function SelectObject Lib "gdi32" (ByVal hDC As Long, ByVal hObject As Long) As Long
+Private Declare Function DeleteObject Lib "gdi32" (ByVal hObject As Long) As Long
+Private Declare Function DeleteDC Lib "gdi32" (ByVal hDC As Long) As Long
+Private Declare Function BitBlt Lib "gdi32" (ByVal hDestDC As Long, ByVal X As Long, ByVal Y As Long, ByVal nWidth As Long, ByVal nHeight As Long, ByVal hSrcDC As Long, ByVal xSrc As Long, ByVal ySrc As Long, ByVal dwRop As Long) As Long
+Private Declare Function CreateSolidBrush Lib "gdi32" (ByVal crColor As Long) As Long
+Private Declare Function CreateFont Lib "gdi32" Alias "CreateFontA" (ByVal nHeight As Long, ByVal nWidth As Long, ByVal nEscapement As Long, ByVal nOrientation As Long, ByVal fnWeight As Long, ByVal fdwItalic As Long, ByVal fdwUnderline As Long, ByVal fdwStrikeOut As Long, ByVal fdwCharSet As Long, ByVal fdwOutputPrecision As Long, ByVal fdwClipPrecision As Long, ByVal fdwQuality As Long, ByVal fdwPitchAndFamily As Long, ByVal lpszFace As String) As Long
+Private Declare Function TextOut Lib "gdi32" Alias "TextOutA" (ByVal hDC As Long, ByVal X As Long, ByVal Y As Long, ByVal lpString As String, ByVal nCount As Long) As Long
+Private Declare Function GetTextExtentPoint32 Lib "gdi32" Alias "GetTextExtentPoint32A" (ByVal hDC As Long, ByVal lpsz As String, ByVal cbString As Long, lpSize As GDI_SIZE) As Long
+Private Declare Function SetBkMode Lib "gdi32" (ByVal hDC As Long, ByVal nBkMode As Long) As Long
+Private Declare Function SetTextColor Lib "gdi32" (ByVal hDC As Long, ByVal crColor As Long) As Long
+Private Declare Function GetDeviceCaps Lib "gdi32" (ByVal hDC As Long, ByVal nIndex As Long) As Long
+Private Declare Function MulDiv Lib "kernel32" (ByVal nNumber As Long, ByVal nNumerator As Long, ByVal nDenominator As Long) As Long
+
+Private Enum ViewFont
+  vfTitle = 0     'FONT_MAIN, FONTSIZE_MAIN, bold
+  vfCPUName = 1   'FONT_SECONDARY, FONTSIZE_SECONDARY, bold
+  vfLoad = 2      'FONT_SECONDARY, FONTSIZE_SECONDARY
+End Enum
+
 Dim m_AutoUpdate As Boolean
 Dim m_UpdateInterval As Long
 Dim m_AutoSize As CPUView_Autosize
@@ -99,6 +138,18 @@ Dim gQuery As Long
 Dim gCounters() As Long
 Dim gHasData As Boolean
 Dim gOpen As Boolean
+
+Dim m_MemDC As Long         'Memory DC holding the whole view.
+Dim m_MemBmp As Long
+Dim m_OldBmp As Long
+Dim m_OldFont As Long
+Dim m_BufW As Long          'Size of the memory bitmap in pixels.
+Dim m_BufH As Long
+Dim m_Fonts(0 To 2) As Long
+Dim m_BrushColor(0 To (MAX_BRUSHES - 1)) As Long
+Dim m_Brush(0 To (MAX_BRUSHES - 1)) As Long
+Dim m_BrushCount As Long
+Dim m_Batch As Boolean      'True while Refresh draws everything; single bars are then not copied one by one.
 
 Dim WithEvents UpdateTimer As CPUTimer
 Attribute UpdateTimer.VB_VarHelpID = -1
@@ -154,11 +205,15 @@ Public Property Let CPUIsHibernating(Index As Long, New_Hibernating As Boolean)
 End Property
 
 Public Sub Refresh(Optional FullRefresh As Boolean = False)
-  UserControl.Cls
+  If EnsureBuffer() = False Then Exit Sub
+  m_Batch = True
+  FillTw 0, 0, (UserControl.ScaleWidth - Screen.TwipsPerPixelX), (UserControl.ScaleHeight - Screen.TwipsPerPixelY), UserControl.BackColor
   DrawBorderAndTitle
   DrawCPUName
   DrawGroupFrames
   DrawCPURects True
+  m_Batch = False
+  PresentPx 0, 0, m_BufW, m_BufH
 End Sub
 
 'Package frames and core tiles behind the bars.
@@ -167,14 +222,168 @@ Private Sub DrawGroupFrames()
   If HasGroupLayout = False Then Exit Sub
   For i = LBound(PackageRECTs) To UBound(PackageRECTs)
     With PackageRECTs(i)
-      If .Right > .Left Then UserControl.Line (.Left, .Top)-(.Right, .Bottom), COLOR_OUTLINE, B
+      If .Right > .Left Then FrameTw .Left, .Top, .Right, .Bottom, COLOR_OUTLINE
     End With
   Next
   For i = LBound(CoreRECTs) To UBound(CoreRECTs)
     With CoreRECTs(i)
-      If .Right > .Left Then UserControl.Line (.Left, .Top)-(.Right, .Bottom), COLOR_CONTROLS, BF
+      If .Right > .Left Then FillTw .Left, .Top, .Right, .Bottom, COLOR_CONTROLS
     End With
   Next
+End Sub
+
+'--- GDI helpers. Coordinates in twips are inclusive (like VB's Line ... B/BF) and are converted to
+'--- pixels here; the layout code keeps working in twips.
+
+Private Function TwToPxX(Twips As Long) As Long
+  TwToPxX = ((Twips + (Screen.TwipsPerPixelX \ 2)) \ Screen.TwipsPerPixelX)
+End Function
+
+Private Function TwToPxY(Twips As Long) As Long
+  TwToPxY = ((Twips + (Screen.TwipsPerPixelY \ 2)) \ Screen.TwipsPerPixelY)
+End Function
+
+Private Sub GetPxRect(X1 As Long, Y1 As Long, X2 As Long, Y2 As Long, r As RECT)
+  r.Left = TwToPxX(X1)
+  r.Top = TwToPxY(Y1)
+  r.Right = (TwToPxX(X2) + 1)
+  r.Bottom = (TwToPxY(Y2) + 1)
+End Sub
+
+Private Sub FillTw(X1 As Long, Y1 As Long, X2 As Long, Y2 As Long, Color As Long)
+  Dim r As RECT
+  If m_MemDC = 0 Then Exit Sub
+  GetPxRect X1, Y1, X2, Y2, r
+  Call FillRect(m_MemDC, r, GetBrush(Color))
+End Sub
+
+Private Sub FrameTw(X1 As Long, Y1 As Long, X2 As Long, Y2 As Long, Color As Long)
+  Dim r As RECT
+  If m_MemDC = 0 Then Exit Sub
+  GetPxRect X1, Y1, X2, Y2, r
+  Call FrameRect(m_MemDC, r, GetBrush(Color))
+End Sub
+
+'Draws Text with its top-left corner at (X, Y) in twips. Returns the text height in twips.
+Private Function TextTw(X As Long, Y As Long, Text As String, FontIndex As ViewFont, Color As Long) As Long
+  Dim s As GDI_SIZE
+  If m_MemDC = 0 Then Exit Function
+  SelectViewFont FontIndex
+  Call SetTextColor(m_MemDC, Color)
+  Call TextOut(m_MemDC, TwToPxX(X), TwToPxY(Y), Text, Len(Text))
+  Call GetTextExtentPoint32(m_MemDC, Text, Len(Text), s)
+  TextTw = (s.cy * Screen.TwipsPerPixelY)
+End Function
+
+'Size of Text in twips.
+Private Function TextSizeTw(Text As String, FontIndex As ViewFont) As POINTAPI
+  Dim s As GDI_SIZE
+  If m_MemDC = 0 Then Exit Function
+  SelectViewFont FontIndex
+  Call GetTextExtentPoint32(m_MemDC, Text, Len(Text), s)
+  TextSizeTw.X = (s.cx * Screen.TwipsPerPixelX)
+  TextSizeTw.Y = (s.cy * Screen.TwipsPerPixelY)
+End Function
+
+Private Sub SelectViewFont(FontIndex As ViewFont)
+  Dim hOld As Long
+  If m_Fonts(FontIndex) = 0 Then CreateViewFonts
+  hOld = SelectObject(m_MemDC, m_Fonts(FontIndex))
+  If m_OldFont = 0 Then m_OldFont = hOld
+End Sub
+
+Private Sub CreateViewFonts()
+  Dim hScreen As Long, dpi As Long
+  hScreen = GetDC(0)
+  dpi = GetDeviceCaps(hScreen, LOGPIXELSY)
+  Call ReleaseDC(0, hScreen)
+  If dpi <= 0 Then dpi = 96
+  If m_Fonts(vfTitle) = 0 Then m_Fonts(vfTitle) = CreateFont(-MulDiv(FONTSIZE_MAIN, dpi, 72), 0, 0, 0, FW_BOLD, 0, 0, 0, 0, 0, 0, 0, 0, FONT_MAIN)
+  If m_Fonts(vfCPUName) = 0 Then m_Fonts(vfCPUName) = CreateFont(-MulDiv(FONTSIZE_SECONDARY, dpi, 72), 0, 0, 0, FW_BOLD, 0, 0, 0, 0, 0, 0, 0, 0, FONT_SECONDARY)
+  If m_Fonts(vfLoad) = 0 Then m_Fonts(vfLoad) = CreateFont(-MulDiv(FONTSIZE_SECONDARY, dpi, 72), 0, 0, 0, FW_NORMAL, 0, 0, 0, 0, 0, 0, 0, 0, FONT_SECONDARY)
+End Sub
+
+'One solid brush per color, created on first use and kept until the control terminates.
+Private Function GetBrush(Color As Long) As Long
+  Dim i As Long
+  For i = 0 To (m_BrushCount - 1)
+    If m_BrushColor(i) = Color Then
+      GetBrush = m_Brush(i)
+      Exit Function
+    End If
+  Next
+  If m_BrushCount >= MAX_BRUSHES Then 'Should not happen (the view uses about 20 colors); recycle the last slot.
+    Call DeleteObject(m_Brush(MAX_BRUSHES - 1))
+    m_BrushCount = (MAX_BRUSHES - 1)
+  End If
+  m_BrushColor(m_BrushCount) = Color
+  m_Brush(m_BrushCount) = CreateSolidBrush(Color)
+  GetBrush = m_Brush(m_BrushCount)
+  m_BrushCount = (m_BrushCount + 1)
+End Function
+
+'Makes sure the memory bitmap matches the control's size. Returns False if there is nothing to draw on.
+Private Function EnsureBuffer() As Boolean
+  Dim w As Long, h As Long, hScreen As Long
+  w = (UserControl.ScaleWidth \ Screen.TwipsPerPixelX)
+  h = (UserControl.ScaleHeight \ Screen.TwipsPerPixelY)
+  If (w < 1 Or h < 1) Then Exit Function
+  If (m_MemDC <> 0 And w = m_BufW And h = m_BufH) Then
+    EnsureBuffer = True
+    Exit Function
+  End If
+  hScreen = GetDC(0)
+  If m_MemDC = 0 Then
+    m_MemDC = CreateCompatibleDC(hScreen)
+    Call SetBkMode(m_MemDC, TRANSPARENT_BK)
+  End If
+  If m_MemBmp <> 0 Then
+    Call SelectObject(m_MemDC, m_OldBmp)
+    Call DeleteObject(m_MemBmp)
+    m_MemBmp = 0
+  End If
+  m_MemBmp = CreateCompatibleBitmap(hScreen, w, h)
+  Call ReleaseDC(0, hScreen)
+  If (m_MemDC = 0 Or m_MemBmp = 0) Then Exit Function
+  m_OldBmp = SelectObject(m_MemDC, m_MemBmp)
+  m_BufW = w
+  m_BufH = h
+  EnsureBuffer = True
+End Function
+
+'Copies a part of the memory bitmap (in pixels) to the window.
+Private Sub PresentPx(X As Long, Y As Long, w As Long, h As Long)
+  Dim hWndDC As Long
+  If (m_MemDC = 0 Or m_MemBmp = 0 Or m_Batch = True) Then Exit Sub
+  hWndDC = GetDC(UserControl.hWnd)
+  If hWndDC = 0 Then Exit Sub
+  Call BitBlt(hWndDC, X, Y, w, h, m_MemDC, X, Y, SRCCOPY)
+  Call ReleaseDC(UserControl.hWnd, hWndDC)
+End Sub
+
+Private Sub PresentTw(X1 As Long, Y1 As Long, X2 As Long, Y2 As Long)
+  Dim r As RECT
+  GetPxRect X1, Y1, X2, Y2, r
+  PresentPx r.Left, r.Top, (r.Right - r.Left), (r.Bottom - r.Top)
+End Sub
+
+Private Sub FreeGDI()
+  Dim i As Long
+  If m_MemDC <> 0 Then
+    If m_OldFont <> 0 Then Call SelectObject(m_MemDC, m_OldFont)
+    If m_OldBmp <> 0 Then Call SelectObject(m_MemDC, m_OldBmp)
+  End If
+  If m_MemBmp <> 0 Then Call DeleteObject(m_MemBmp)
+  If m_MemDC <> 0 Then Call DeleteDC(m_MemDC)
+  m_MemBmp = 0: m_MemDC = 0: m_OldBmp = 0: m_OldFont = 0: m_BufW = 0: m_BufH = 0
+  For i = 0 To 2
+    If m_Fonts(i) <> 0 Then Call DeleteObject(m_Fonts(i))
+    m_Fonts(i) = 0
+  Next
+  For i = 0 To (m_BrushCount - 1)
+    Call DeleteObject(m_Brush(i))
+  Next
+  m_BrushCount = 0
 End Sub
 
 Public Sub UpdateView()
@@ -197,30 +406,22 @@ Private Sub DrawBorder()
   Dim cY As Long
   With UserControl
     cY = (Screen.TwipsPerPixelY * 10)
-    UserControl.Line (0, cY)-((.ScaleWidth - Screen.TwipsPerPixelX), (.ScaleHeight - Screen.TwipsPerPixelY)), COLOR_OUTLINE, B
-    UserControl.Line (Screen.TwipsPerPixelX, (cY + Screen.TwipsPerPixelY))-((.ScaleWidth - (Screen.TwipsPerPixelX * 2)), (.ScaleHeight - (Screen.TwipsPerPixelY * 2))), COLOR_OUTLINE, B
+    FrameTw 0, cY, (.ScaleWidth - Screen.TwipsPerPixelX), (.ScaleHeight - Screen.TwipsPerPixelY), COLOR_OUTLINE
+    FrameTw Screen.TwipsPerPixelX, (cY + Screen.TwipsPerPixelY), (.ScaleWidth - (Screen.TwipsPerPixelX * 2)), (.ScaleHeight - (Screen.TwipsPerPixelY * 2)), COLOR_OUTLINE
   End With
 End Sub
 
 Private Sub DrawTitle()
-  SetControlFont True, , True
-  With UserControl
-    .CurrentX = (Screen.TwipsPerPixelX * 10)
-    .CurrentY = Screen.TwipsPerPixelY
-  End With
-  UserControl.Print CPUVIEW_TITLE
-  ViewTop = (UserControl.CurrentY + Screen.TwipsPerPixelY)
+  Dim h As Long
+  h = TextTw((Screen.TwipsPerPixelX * 10), Screen.TwipsPerPixelY, CPUVIEW_TITLE, vfTitle, UserControl.ForeColor)
+  ViewTop = (Screen.TwipsPerPixelY + h + Screen.TwipsPerPixelY)
 End Sub
 
 Private Sub DrawCPUName()
-  Dim X As Long
-  SetControlFont , True, True
-  With UserControl
-    .CurrentX = ((UserControl.ScaleWidth - UserControl.TextWidth(m_DisplayCPUName)) \ 2)
-    .CurrentY = ViewTop
-  End With
-  UserControl.Print m_DisplayCPUName
-  ViewTop = (UserControl.CurrentY + Screen.TwipsPerPixelY)
+  Dim h As Long, X As Long
+  X = ((UserControl.ScaleWidth - TextSizeTw(m_DisplayCPUName, vfCPUName).X) \ 2)
+  h = TextTw(X, ViewTop, m_DisplayCPUName, vfCPUName, UserControl.ForeColor)
+  ViewTop = (ViewTop + h + Screen.TwipsPerPixelY)
 End Sub
 
 Private Sub DrawCPURects(Optional FullRedraw As Boolean = False)
@@ -232,11 +433,15 @@ End Sub
 
 Private Sub DrawCPURect(RectIndex As Long, Optional FullRedraw As Boolean = False)
   If (RectIndex <= 0 Or RectIndex > TotalCores) Then Exit Sub
+  If m_MemDC = 0 Then Exit Sub
+  'The bar is always redrawn completely from its background (VB's AutoRedraw kept the old pixels,
+  'so FullRedraw only mattered there).
   With cpuRECTs(RectIndex)
-    If FullRedraw = True Then UserControl.Line (.Left, .Top)-(.Right, .Bottom), GetCPUBackColor(RectIndex), BF
+    FillTw .Left, .Top, .Right, .Bottom, GetCPUBackColor(RectIndex)
     If gHasData Then DrawCPUFlood RectIndex
     If m_AutoUpdate = True Then DrawCPULoadText RectIndex
-    UserControl.Line (.Left, .Top)-(.Right, .Bottom), GetCPUBorderColor(RectIndex), B
+    FrameTw .Left, .Top, .Right, .Bottom, GetCPUBorderColor(RectIndex)
+    PresentTw .Left, .Top, .Right, .Bottom
   End With
 End Sub
 
@@ -245,21 +450,18 @@ Private Sub DrawCPUFlood(CPUIndex As Long)
   h = GetCPUFloodHeight(CPUIndex)
   If h < 1 Then Exit Sub
   With cpuRECTs(CPUIndex)
-    UserControl.Line (.Left, (.Bottom - h))-(.Right, .Bottom), GetCPUFloodColor(CPUIndex), BF
+    FillTw .Left, (.Bottom - h), .Right, .Bottom, GetCPUFloodColor(CPUIndex)
   End With
 End Sub
 
 Private Sub DrawCPULoadText(CPUIndex As Long)
-  Dim t As String
+  Dim t As String, s As POINTAPI
   If LoadTextSize = 0 Then Exit Sub
   t = CStr(Int(CPULoad(CPUIndex - 1)) & "%")
-  SetControlFont , True
-  UserControl.ForeColor = COLOR_TEXT
+  s = TextSizeTw(t, vfLoad)
   With cpuRECTs(CPUIndex)
-    UserControl.CurrentX = (.Left + (((.Right - .Left) - UserControl.TextWidth(t)) \ 2))
-    UserControl.CurrentY = (.Bottom - (UserControl.TextHeight(t) + (Screen.TwipsPerPixelY * 2)))
+    Call TextTw((.Left + (((.Right - .Left) - s.X) \ 2)), (.Bottom - (s.Y + (Screen.TwipsPerPixelY * 2))), t, vfLoad, COLOR_TEXT)
   End With
-  UserControl.Print t
 End Sub
 
 Private Function GetCPUFloodHeight(CPUIndex As Long) As Long
@@ -755,8 +957,17 @@ Private Sub UserControl_Resize()
   Refresh True
 End Sub
 
+Private Sub UserControl_Paint()
+  If (m_MemDC = 0 Or m_BufW <> (UserControl.ScaleWidth \ Screen.TwipsPerPixelX) Or m_BufH <> (UserControl.ScaleHeight \ Screen.TwipsPerPixelY)) Then
+    Refresh True
+  Else
+    PresentPx 0, 0, m_BufW, m_BufH
+  End If
+End Sub
+
 Private Sub UserControl_Terminate()
   KillUpdateTimer
+  FreeGDI
   If gOpen = True Then
     Call PdhCloseQuery(gQuery)
     gOpen = False
