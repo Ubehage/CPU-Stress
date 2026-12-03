@@ -71,23 +71,20 @@ Global ExitNow As Boolean
 Global IsRunningInIDE As Boolean
 
 Sub Main()
-  Dim StartMode As Start_Code
   IsRunningInIDE = IsInIDE()
   Call InitCommonControls
-  StartMode = Start()
-  If StartMode = scNone Then Exit Sub
-  PublishProcessID
-  Select Case StartMode
+  Select Case Start()
     Case Start_Code.scMainWindow
-      If Not IsRunningInIDE Then SetProcessPriority pcAboveNormal
       LoadMainForm
     Case Start_Code.scStressWorker
-      SetProcessPriority pcNormal
       FillCPUInfo
       LoadStressForm
     Case Else
       Exit Sub
   End Select
+  SharedMemory.Instances(SharedMemOffset).mProcessID = GetMypId
+  Call WriteToSharedMemory(False)
+  'SetProcessPriority pcHigh
 End Sub
 
 Private Function Start() As Start_Code
@@ -97,7 +94,7 @@ Private Function Start() As Start_Code
   End If
   Call ReadCommandLine(Command)
   If DoRun = True Then
-    If SharedMemOffset < 1 Or SharedMemOffset > UBound(SharedMemory.Instances) Then
+    If SharedMemOffset = 0 Then
       MsgBox "Invalid command parameters!" & vbCrLf & "This program will now exit.", vbOKOnly Or vbInformation, "Invalid command parameters"
       UnloadAll
       Exit Function
@@ -130,20 +127,17 @@ Private Sub LoadStressForm()
 End Sub
 
 Public Sub UnloadAll()
-  StressShutdown
-  StressWorkersShutdown
-  MouseShutdown
   Call CloseSharedMemory
   UnhookWindowProc
 End Sub
 
 Public Function IsInIDE() As Boolean
-  Dim InIDE As Boolean
-  InIDE = False
+  Dim inIDE As Boolean
+  inIDE = False
   On Error Resume Next
-  Debug.Assert MakeIDECheck(InIDE)
+  Debug.Assert MakeIDECheck(inIDE)
   On Error GoTo 0
-  IsInIDE = InIDE
+  IsInIDE = inIDE
 End Function
 
 Private Function MakeIDECheck(bSet As Boolean) As Boolean
@@ -199,7 +193,7 @@ Public Sub LaunchNewStresser(Optional Index As Long = 0)
   End With
   Call WriteToSharedMemory(False, i)
   On Error GoTo ShellError
-  LaunchOwnedStressWorker GetAppFile(), cL, i
+  Shell cL, vbNormal
 ExitLaunch:
   On Error GoTo 0
   Exit Sub

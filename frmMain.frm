@@ -278,7 +278,7 @@ Private Sub KillStatusTimer()
 End Sub
 
 Private Sub CheckActiveProcesses()
-  Dim i As Long, p As Long, Failed As Long
+  Dim i As Long, p As Long
   Call ReadFromSharedMemory(True)
   For i = 1 To TotalCores
     With SharedMemory.Instances(i)
@@ -302,10 +302,9 @@ Private Sub CheckActiveProcesses()
                 CPUView1.CPUIsHibernating(i) = True
               Else
                 .mCommand = MEMMSG_RESUME
-                SendWorkerCommand i, .mCommand
+                Call WriteToSharedMemory(False, i)
               End If
             Else
-              If .mStatus = MEMSTATUS_FAILED Then Failed = Failed + 1
               CPUView1.CPUIsBusy(i) = False
               CPUView1.CPUIsHibernating(i) = False
             End If
@@ -314,7 +313,6 @@ Private Sub CheckActiveProcesses()
     End With
   Next
   Status1.Text = Replace$(STATUS_TEXT, "%p%", CStr(p))
-  If Failed > 0 Then Status1.Text = Status1.Text & " " & CStr(Failed) & " worker(s) failed to start."
   cmdStopAll.Enabled = Not (p = 0)
   cmdStartAll.Enabled = (p < TotalCores)
 End Sub
@@ -331,14 +329,14 @@ Private Sub StartAllStressers()
       Else
         If IsProcessAlive(.mProcessID) = True Then
           Select Case .mStatus
-            Case MEMSTATUS_IDLE, MEMSTATUS_FAILED
+            Case MEMSTATUS_IDLE
               .mCommand = MEMMSG_RUNSTRESS
             Case MEMSTATUS_HIBERNATING
               .mCommand = MEMMSG_RESUME
             Case Else
               .mCommand = &H0
           End Select
-          If .mCommand <> &H0 Then SendWorkerCommand i, .mCommand
+          If .mCommand <> &H0 Then Call WriteToSharedMemory(False, i)
         Else
           ClearSharedMemoryIndex i
           LaunchNewStresser i
@@ -350,8 +348,8 @@ End Sub
 
 Private Sub CloseAllStressers(Optional StopOnly As Boolean = False)
   If StopOnly Then
-    ' Include newly launched workers whose initial RUN is still pending.
-    DispatchCommandToWorkers MEMMSG_STOPSTRESS
+    DispatchCommandToWorkers MEMMSG_STOPSTRESS, MEMSTATUS_RUNNING
+    DispatchCommandToWorkers MEMMSG_STOPSTRESS, MEMSTATUS_HIBERNATING
   Else
     DispatchCommandToWorkers MEMMSG_EXIT
   End If
@@ -376,7 +374,7 @@ Private Sub DispatchCommandToWorkers(NewCommand As Long, Optional CheckStatus As
       End If
       If SetMsg = True Then
         .mCommand = NewCommand
-        SendWorkerCommand i, NewCommand
+        Call WriteToSharedMemory(False, i)
       End If
     End With
   Next
@@ -409,7 +407,6 @@ Private Sub cmdStopAll_Click()
 End Sub
 
 Private Sub CPUView1_Click(Index As Long)
-  If Index < 1 Or Index > TotalCores Then Exit Sub
   Call ReadFromSharedMemory(False, Index)
   With SharedMemory.Instances(Index)
     If .mProcessID = 0 Then
@@ -422,10 +419,10 @@ Private Sub CPUView1_Click(Index As Long)
         Else
           If .mStatus = MEMSTATUS_RUNNING Then
             .mCommand = MEMMSG_STOPSTRESS
-          ElseIf .mStatus = MEMSTATUS_IDLE Or .mStatus = MEMSTATUS_FAILED Then
+          ElseIf .mStatus = MEMSTATUS_IDLE Then
             .mCommand = MEMMSG_RUNSTRESS
           End If
-          SendWorkerCommand Index, .mCommand
+          Call WriteToSharedMemory(False, Index)
         End If
       End If
     End If
@@ -434,19 +431,9 @@ End Sub
 
 Private Sub Form_Resize()
   MoveObjects
-  MouseRefreshAll
-End Sub
-
-Private Sub Form_Activate()
-  MouseRefreshAll
-End Sub
-
-Private Sub Form_Deactivate()
-  MouseCancelAll mcDeactivated
 End Sub
 
 Private Sub Form_Unload(Cancel As Integer)
-  MouseShutdown
   KillStatusTimer
   CloseAllStressers
   ClearSharedMemoryIndex SharedMemOffset
@@ -459,7 +446,7 @@ Private Sub StatusTimer_Timer()
   If ExitNow Then Unload Me: Exit Sub
   CheckActiveProcesses
   Call DoEvents2(Me.hWnd)
-  If Not StatusTimer Is Nothing Then StatusTimer.Enabled = True
+  StatusTimer.Enabled = True
 End Sub
 
 Private Sub txtInterval_Change()
