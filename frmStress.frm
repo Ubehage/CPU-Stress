@@ -68,9 +68,7 @@ Private Sub KillIdleTimer()
 End Sub
 
 Private Sub RunStress()
-  Call ReadFromSharedMemory(False, SharedMemOffset)
-  SharedMemory.Instances(SharedMemOffset).mStatus = MEMSTATUS_RUNNING
-  Call WriteToSharedMemory(False)
+  Call WriteSharedField(SharedMemOffset, SHAREDFIELD_STATUS, MEMSTATUS_RUNNING)
   InStressLoop = True
   Do
     Call StressLoop
@@ -86,36 +84,23 @@ Private Sub RunStress()
 End Sub
 
 Private Sub CheckAppMessage()
-  Call ReadFromSharedMemory(False, SharedMemOffset)
-  With SharedMemory.Instances(SharedMemOffset)
-    Select Case .mCommand
-      Case MEMMSG_RUNSTRESS
-        .mCommand = 0
-        Call WriteToSharedMemory(False)
-        If InStressLoop = False Then doStartStress = True
-      Case MEMMSG_STOPSTRESS
-        .mCommand = 0
-        .mStatus = MEMSTATUS_IDLE
-        Call WriteToSharedMemory(False)
-        If InStressLoop = True Then ExitStressLoop = True
-      Case MEMMSG_EXIT
-        .mCommand = 0
-        .mStatus = MEMSTATUS_EXITING
-        Call WriteToSharedMemory(False)
-        ExitNow = True
-        If InStressLoop Then ExitStressLoop = True
-      Case MEMMSG_HIBERNATE
-        .mCommand = 0
-        .mStatus = MEMSTATUS_HIBERNATING
-        Call WriteToSharedMemory(False)
-        HibernationTrigger True
-      Case MEMMSG_RESUME
-        .mCommand = 0
-        .mStatus = MEMSTATUS_IDLE
-        Call WriteToSharedMemory(False)
-        HibernationTrigger False
-    End Select
-  End With
+  Select Case TakeSharedCommand(SharedMemOffset)
+    Case MEMMSG_RUNSTRESS
+      If InStressLoop = False Then doStartStress = True
+    Case MEMMSG_STOPSTRESS
+      Call WriteSharedField(SharedMemOffset, SHAREDFIELD_STATUS, MEMSTATUS_IDLE)
+      If InStressLoop = True Then ExitStressLoop = True
+    Case MEMMSG_EXIT
+      Call WriteSharedField(SharedMemOffset, SHAREDFIELD_STATUS, MEMSTATUS_EXITING)
+      ExitNow = True
+      If InStressLoop Then ExitStressLoop = True
+    Case MEMMSG_HIBERNATE
+      Call WriteSharedField(SharedMemOffset, SHAREDFIELD_STATUS, MEMSTATUS_HIBERNATING)
+      HibernationTrigger True
+    Case MEMMSG_RESUME
+      Call WriteSharedField(SharedMemOffset, SHAREDFIELD_STATUS, MEMSTATUS_IDLE)
+      HibernationTrigger False
+  End Select
 End Sub
 
 Private Sub Form_Unload(Cancel As Integer)
@@ -127,6 +112,7 @@ End Sub
 Private Sub IdleTimer_Timer()
   IdleTimer.Enabled = False
   CheckAppMessage
+  If IsProcessAlive(SharedMemory.Instances(0).mProcessID) = False Then ExitNow = True 'The main window is gone.
   If ExitNow = True Then
     Unload Me
     Exit Sub

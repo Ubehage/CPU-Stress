@@ -163,6 +163,7 @@ Attribute VB_Exposed = False
 Option Explicit
 
 Private Const STATUS_TEXT As String = "%p% active processes."
+Private Const MAX_UPDATE_INTERVAL As Long = 60000
 
 Dim o_OnTop As Boolean
 Dim o_LiveUpdate As Boolean
@@ -256,9 +257,27 @@ Private Sub SaveUISettings()
   SaveSetting SETTINGS_APPNAME, SETTINGS_SECTION, SETTINGS_HEIGHT, Me.Height
 End Sub
 
+Private Function GetIntervalTextValue() As Long
+  'Returns 0 for anything that is not a whole number from 1 to MAX_UPDATE_INTERVAL.
+  Dim t As String
+  t = Trim$(txtInterval.Text)
+  If (Len(t) = 0 Or Len(t) > Len(CStr(MAX_UPDATE_INTERVAL))) Then Exit Function
+  If IsDigitsOnly(t) = False Then Exit Function
+  If CLng(t) <= MAX_UPDATE_INTERVAL Then GetIntervalTextValue = CLng(t)
+End Function
+
+Private Function IsDigitsOnly(Text As String) As Boolean
+  Dim i As Long
+  If Len(Text) = 0 Then Exit Function
+  For i = 1 To Len(Text)
+    If (Mid$(Text, i, 1) < "0" Or Mid$(Text, i, 1) > "9") Then Exit Function
+  Next
+  IsDigitsOnly = True
+End Function
+
 Private Sub CheckIntervalText()
   Dim v As Long, e As Boolean
-  If txtInterval.Text <> "" Then v = CLng(txtInterval.Text)
+  v = GetIntervalTextValue()
   If v > 0 Then e = Not (v = CPUView1.UpdateInterval) Else e = False
   If (e = True And CPUView1.AutoUpdate = True) Then cmdInterval.Enabled = True Else cmdInterval.Enabled = False
   txtInterval.Enabled = CPUView1.AutoUpdate
@@ -301,8 +320,7 @@ Private Sub CheckActiveProcesses()
                 p = (p + 1)
                 CPUView1.CPUIsHibernating(i) = True
               Else
-                .mCommand = MEMMSG_RESUME
-                Call WriteToSharedMemory(False, i)
+                Call WriteSharedField(i, SHAREDFIELD_COMMAND, MEMMSG_RESUME)
               End If
             Else
               CPUView1.CPUIsBusy(i) = False
@@ -330,13 +348,10 @@ Private Sub StartAllStressers()
         If IsProcessAlive(.mProcessID) = True Then
           Select Case .mStatus
             Case MEMSTATUS_IDLE
-              .mCommand = MEMMSG_RUNSTRESS
+              Call WriteSharedField(i, SHAREDFIELD_COMMAND, MEMMSG_RUNSTRESS)
             Case MEMSTATUS_HIBERNATING
-              .mCommand = MEMMSG_RESUME
-            Case Else
-              .mCommand = &H0
+              Call WriteSharedField(i, SHAREDFIELD_COMMAND, MEMMSG_RESUME)
           End Select
-          If .mCommand <> &H0 Then Call WriteToSharedMemory(False, i)
         Else
           ClearSharedMemoryIndex i
           LaunchNewStresser i
@@ -372,10 +387,7 @@ Private Sub DispatchCommandToWorkers(NewCommand As Long, Optional CheckStatus As
       If .mProcessID <> 0 Then
         If CheckStatus = &H0 Then SetMsg = True Else If .mStatus = CheckStatus Then SetMsg = True
       End If
-      If SetMsg = True Then
-        .mCommand = NewCommand
-        Call WriteToSharedMemory(False, i)
-      End If
+      If SetMsg = True Then Call WriteSharedField(i, SHAREDFIELD_COMMAND, NewCommand)
     End With
   Next
 End Sub
@@ -391,8 +403,8 @@ End Sub
 
 Private Sub cmdInterval_Click()
   Dim v As Long
-  If txtInterval.Text <> "" Then v = CLng(txtInterval.Text)
-  If v > 0 Then CPUView1.UpdateInterval = CLng(txtInterval.Text)
+  v = GetIntervalTextValue()
+  If v > 0 Then CPUView1.UpdateInterval = v
   CheckIntervalText
 End Sub
 
@@ -418,11 +430,10 @@ Private Sub CPUView1_Click(Index As Long)
           LaunchNewStresser Index
         Else
           If .mStatus = MEMSTATUS_RUNNING Then
-            .mCommand = MEMMSG_STOPSTRESS
+            Call WriteSharedField(Index, SHAREDFIELD_COMMAND, MEMMSG_STOPSTRESS)
           ElseIf .mStatus = MEMSTATUS_IDLE Then
-            .mCommand = MEMMSG_RUNSTRESS
+            Call WriteSharedField(Index, SHAREDFIELD_COMMAND, MEMMSG_RUNSTRESS)
           End If
-          Call WriteToSharedMemory(False, Index)
         End If
       End If
     End If
@@ -451,12 +462,14 @@ End Sub
 
 Private Sub txtInterval_Change()
   With txtInterval
-    If (IsNumeric(.Text) = False And .Text <> "") Then
+    If .Text = "" Then
+      'Empty is allowed while typing. (Assigning "" to the Long LastGoodTextVal raised error 13.)
+    ElseIf IsDigitsOnly(.Text) = False Or Len(.Text) > Len(CStr(MAX_UPDATE_INTERVAL)) Then
       ChangedByCode = True
       txtInterval.Text = LastGoodTextVal
       ChangedByCode = False
     Else
-      LastGoodTextVal = .Text
+      LastGoodTextVal = CLng(.Text)
     End If
   End With
   CheckIntervalText
@@ -479,10 +492,6 @@ Private Sub txtInterval_KeyDown(KeyCode As Integer, Shift As Integer)
 End Sub
 
 Private Sub txtInterval_KeyPress(KeyAscii As Integer)
-  Select Case KeyAscii
-    Case vbKeyBack, vbKeyDelete
-      Exit Sub
-  End Select
-  If KeyAscii = vbKeyBack Then Exit Sub
+  If KeyAscii = vbKeyBack Then Exit Sub 'vbKeyDelete is a key code; as KeyAscii, 46 is "."
   If (KeyAscii < 48 Or KeyAscii > 57) Then KeyAscii = 0
 End Sub

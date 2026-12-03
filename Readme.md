@@ -1,4 +1,4 @@
-# CPU-Stress Tool (1.1.6)
+# CPU-Stress Tool (1.3.0)
 
 A small and portable CPU stress tool with full user-control over each logical processor.
 
@@ -25,6 +25,20 @@ A small and portable CPU stress tool with full user-control over each logical pr
     - Systems with active thermal monitoring
 
 ## Recent changes:  
+(1.3.0):  
+- Replaces the experimental 1.2.0; this version continues from 1.1.6.
+- New stress loop for CPUs with AVX: only independent multiply/add operations on all four FP pipes.
+  On a Ryzen 9 3950X it draws about 116 W against about 107 W for the previous loop, and reaches both
+  current limits (TDC and EDC).
+- Rewrote the SSE and x87 stress loops (the x87 loop no longer causes FPU stack faults).
+- Detects FMA3 (shown as "FMA/YMM") and checks OSXSAVE before using XGETBV (could crash on some systems).
+- Stress processes now react to stop/exit within about 0.3 s instead of 1.5-2 s.
+- The CPU view groups the logical processors by physical core and CPU.
+- Fixed: the last core's process slot was never cleared.
+- Fixed: idle stress processes kept running if the main window was killed.
+- Fixed: the update-interval box could crash the program (empty or very long values).
+- Fixed: commands to stress processes could get lost when sent at the wrong moment.
+  
 (1.1.6):  
 - Fixed a few bugs with hibernation awareness.
     

@@ -82,8 +82,7 @@ Sub Main()
     Case Else
       Exit Sub
   End Select
-  SharedMemory.Instances(SharedMemOffset).mProcessID = GetMypId
-  Call WriteToSharedMemory(False)
+  Call WriteSharedField(SharedMemOffset, SHAREDFIELD_PROCESSID, GetMypId)
   'SetProcessPriority pcHigh
 End Sub
 

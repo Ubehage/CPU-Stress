@@ -36,6 +36,16 @@ Private Declare Function CreateFileMapping Lib "kernel32" Alias "CreateFileMappi
 Private Declare Function OpenFileMapping Lib "kernel32" Alias "OpenFileMappingA" (ByVal dwDesiredAccess As Long, ByVal bInheritHandle As Long, ByVal lpName As String) As Long
 Private Declare Function MapViewOfFile Lib "kernel32" (ByVal hFileMappingObject As Long, ByVal dwDesiredAccess As Long, ByVal dwFileOffsetHigh As Long, ByVal dwFileOffsetLow As Long, ByVal dwNumberOfBytesToMap As Long) As Long
 Private Declare Function UnmapViewOfFile Lib "kernel32" (ByVal lpBaseAddress As Long) As Long
+Private Declare Function InterlockedCompareExchange Lib "kernel32" (ByVal Destination As Long, ByVal Exchange As Long, ByVal Comperand As Long) As Long
+
+'Byte offsets of the fields in SHAREDMEM_DATA. Aligned 4-byte reads and writes are atomic on x86,
+'so single fields can be written without disturbing the fields another process owns.
+'Ownership: the main window writes mCommand (and the whole slot while launching a worker);
+'a worker writes mStatus and mProcessID, and clears mCommand only with TakeSharedCommand.
+Global Const SHAREDFIELD_PROCESSID As Long = 0
+Global Const SHAREDFIELD_ASSIGNEDCORE As Long = 4
+Global Const SHAREDFIELD_COMMAND As Long = 8
+Global Const SHAREDFIELD_STATUS As Long = 12
     
 Dim SharedMemHandle As Long
 Dim SharedMemBase As Long
@@ -106,8 +116,51 @@ Public Function ReadFromSharedMemory(Optional ReadAllData As Boolean = False, Op
   ReadFromSharedMemory = True
 End Function
 
+Private Function GetSharedFieldAddress(Slot As Long, FieldOffset As Long) As Long
+  If SharedMemBase = 0 Then Exit Function
+  If (Slot < LBound(SharedMemory.Instances) Or Slot > UBound(SharedMemory.Instances)) Then Exit Function
+  If (FieldOffset < 0 Or FieldOffset > (SHAREDMEM_DATASIZE - 4) Or (FieldOffset Mod 4) <> 0) Then Exit Function
+  GetSharedFieldAddress = (SharedMemBase + (Slot * SHAREDMEM_DATASIZE) + FieldOffset)
+End Function
+
+Private Sub SetLocalField(Slot As Long, FieldOffset As Long, Value As Long)
+  With SharedMemory.Instances(Slot)
+    Select Case FieldOffset
+      Case SHAREDFIELD_PROCESSID: .mProcessID = Value
+      Case SHAREDFIELD_ASSIGNEDCORE: .mAssignedCore = Value
+      Case SHAREDFIELD_COMMAND: .mCommand = Value
+      Case SHAREDFIELD_STATUS: .mStatus = Value
+    End Select
+  End With
+End Sub
+
+'Writes one field of a slot to shared memory (and to the local copy).
+Public Function WriteSharedField(Slot As Long, FieldOffset As Long, Value As Long) As Boolean
+  Dim mAddr As Long
+  mAddr = GetSharedFieldAddress(Slot, FieldOffset)
+  If mAddr = 0 Then Exit Function
+  CopyMemoryByVal mAddr, Value, 4
+  SetLocalField Slot, FieldOffset, Value
+  WriteSharedField = True
+End Function
+
+'Reads a slot's command and clears it, but only if it is still the same command.
+'Returns the command taken, or 0 when there was none (or it changed meanwhile; it is then taken next time).
+Public Function TakeSharedCommand(Slot As Long) As Long
+  Dim mAddr As Long, c As Long
+  mAddr = GetSharedFieldAddress(Slot, SHAREDFIELD_COMMAND)
+  If mAddr = 0 Then Exit Function
+  CopyMemory c, ByVal mAddr, 4
+  If c = 0 Then Exit Function
+  If InterlockedCompareExchange(mAddr, 0, c) = c Then
+    SetLocalField Slot, SHAREDFIELD_COMMAND, 0
+    TakeSharedCommand = c
+  End If
+End Function
+
 Public Sub ClearSharedMemoryIndex(mOffset As Long)
-  If (mOffset < 0 Or mOffset > (TotalCores - 1)) Then Exit Sub
+  'Slot 0 is the main window, slots 1..TotalCores are the workers.
+  If (mOffset < 0 Or mOffset > TotalCores Or mOffset > UBound(SharedMemory.Instances)) Then Exit Sub
   With SharedMemory.Instances(mOffset)
     .mAssignedCore = 0
     .mCommand = 0

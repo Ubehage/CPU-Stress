@@ -8,6 +8,7 @@ Public Enum CPU_Capabilities
   ccAVX_YMM = &H2
   ccSSE2 = &H3
   ccLegacy = &H4
+  ccFMA = &H5   'AVX on YMM registers plus FMA3.
 End Enum
 
 Private Type CPUID_Result
@@ -20,7 +21,10 @@ End Type
 Public Type CPU_Info
   Name As String
   PhysicalCores As Long
-  KernelsPerCore() As Long
+  KernelsPerCore() As Long  'Per physical core (1-based): number of logical processors.
+  CoreMask() As Long        'Per physical core: affinity mask of its logical processors (bit n = processor n).
+  CorePackage() As Long     'Per physical core: the package (physical CPU) it belongs to, 1-based.
+  Packages As Long          'Number of packages (physical CPUs).
 End Type
 
 Private Type SYSTEM_LOGICAL_PROCESSOR_INFORMATION
@@ -40,25 +44,43 @@ Public Function GetCPUCoreCount() As CPU_Info
   Dim i As Long
   Dim bBuffer() As Byte, cbBuffer As Long, nEntries As Long, structSize As Long, info As SYSTEM_LOGICAL_PROCESSOR_INFORMATION
   Dim bOffset As Long
-  Dim r As CPU_Info
+  Dim r As CPU_Info, pkgMask() As Long, nPkg As Long, c As Long, p As Long
   structSize = LenB(info)
   Call GetLogicalProcessorInformation(ByVal 0&, cbBuffer)
   If cbBuffer = 0 Then Exit Function
   ReDim bBuffer(cbBuffer - 1) As Byte
   If GetLogicalProcessorInformation(bBuffer(0), cbBuffer) = 0 Then Exit Function
-  nEntries = (cbBuffer / structSize)
-  GetCPUCoreCount.PhysicalCores = 0
-  Erase GetCPUCoreCount.KernelsPerCore
+  nEntries = (cbBuffer \ structSize)
+  If nEntries < 1 Then Exit Function
+  ReDim r.KernelsPerCore(1 To nEntries) As Long
+  ReDim r.CoreMask(1 To nEntries) As Long
+  ReDim r.CorePackage(1 To nEntries) As Long
+  ReDim pkgMask(1 To nEntries) As Long
   For i = 0 To (nEntries - 1)
     bOffset = (i * structSize)
     CopyMemory info, bBuffer(bOffset), structSize
     Select Case info.Relationship
-      Case 0
-        If (GetCPUCoreCount.PhysicalCores Mod 5) = 0 Then ReDim Preserve GetCPUCoreCount.KernelsPerCore(1 To (GetCPUCoreCount.PhysicalCores + 5)) As Long
-        GetCPUCoreCount.PhysicalCores = (GetCPUCoreCount.PhysicalCores + 1)
-        GetCPUCoreCount.KernelsPerCore(GetCPUCoreCount.PhysicalCores) = CountKernelBits(info.ProcessorMask)
+      Case 0 'RelationProcessorCore
+        r.PhysicalCores = (r.PhysicalCores + 1)
+        r.KernelsPerCore(r.PhysicalCores) = CountKernelBits(info.ProcessorMask)
+        r.CoreMask(r.PhysicalCores) = info.ProcessorMask
+      Case 3 'RelationProcessorPackage
+        nPkg = (nPkg + 1)
+        pkgMask(nPkg) = info.ProcessorMask
     End Select
   Next
+  For c = 1 To r.PhysicalCores
+    r.CorePackage(c) = 1
+    For p = 1 To nPkg
+      If (pkgMask(p) And r.CoreMask(c)) <> 0 Then
+        r.CorePackage(c) = p
+        Exit For
+      End If
+    Next
+  Next
+  If nPkg < 1 Then nPkg = 1
+  r.Packages = nPkg
+  GetCPUCoreCount = r
 End Function
 
 Public Function CountAllCores(cInfo As CPU_Info) As Long
@@ -80,6 +102,15 @@ Private Function CountKernelBits(ByVal kMask As Long) As Long
   Loop
   If (kMask And &H80000000) <> 0 Then r = (r + 1)
   CountKernelBits = r
+End Function
+
+'Value of bit n (0-31) in a Long mask.
+Public Function GetMaskBit(BitIndex As Long) As Long
+  If BitIndex = 31 Then
+    GetMaskBit = &H80000000
+  ElseIf (BitIndex >= 0 And BitIndex < 31) Then
+    GetMaskBit = (2 ^ BitIndex)
+  End If
 End Function
 
 Public Function GetCPUName() As String
@@ -128,7 +159,14 @@ Public Function GetCPUCapabilities() As CPU_Capabilities
   AllowAssemblyExecution cpuCode()
   Call CallWindowProc(VarPtr(cpuCode(0)), 1, VarPtr(CPUResult), 0, 0)
   If (CPUResult.dwECX And &H10000000) Then
-    If IsYMMEnabled() = True Then GetCPUCapabilities = ccAVX_YMM Else GetCPUCapabilities = ccAVX
+    'XGETBV raises #UD unless the OS has enabled XSAVE (OSXSAVE, ECX bit 27), so check that first.
+    If (CPUResult.dwECX And &H8000000) = 0 Then
+      GetCPUCapabilities = ccAVX
+    ElseIf IsYMMEnabled() = True Then
+      If (CPUResult.dwECX And &H1000&) <> 0 Then GetCPUCapabilities = ccFMA Else GetCPUCapabilities = ccAVX_YMM 'FMA3: ECX bit 12
+    Else
+      GetCPUCapabilities = ccAVX
+    End If
   ElseIf (CPUResult.dwEDX And &H4000000) Then
     GetCPUCapabilities = ccSSE2
   Else

@@ -40,6 +40,10 @@ Private Const KERNEL_PIXEL_WIDTH As Long = 20
 Private Const KERNEL_PIXEL_HEIGHT As Long = 40
 Private Const KERNEL_PIXEL_SPACING As Long = 7
 Private Const KERNEL_PIXEL_INDENT = 5
+Private Const PACKAGE_PIXEL_PAD As Long = 4   'Space between a package frame and its cores.
+Private Const CORE_PIXEL_GAP As Long = 6      'Space between core tiles.
+Private Const CORE_PIXEL_PAD As Long = 3      'Space between a core tile's edge and its bars.
+Private Const BAR_PIXEL_GAP As Long = 2       'Space between the bars of one core.
 
 Private Const PDH_FMT_DOUBLE As Long = &H200
 
@@ -65,7 +69,11 @@ Dim m_AutoUpdate As Boolean
 Dim m_UpdateInterval As Long
 Dim m_AutoSize As CPUView_Autosize
 
-Dim cpuRECTs() As RECT
+Dim cpuRECTs() As RECT      'Per logical processor (1-based): its bar.
+Dim CoreRECTs() As RECT     'Per physical core: its tile.
+Dim PackageRECTs() As RECT  'Per package: its frame.
+Dim MaxThreadsPerCore As Long
+Dim HasGroupLayout As Boolean 'CoreRECTs/PackageRECTs are allocated.
 Dim CPULoad() As Double
 Dim oldCPULoad() As Double
 Dim CPUBusy() As Boolean
@@ -149,7 +157,24 @@ Public Sub Refresh(Optional FullRefresh As Boolean = False)
   UserControl.Cls
   DrawBorderAndTitle
   DrawCPUName
-  DrawCPURects
+  DrawGroupFrames
+  DrawCPURects True
+End Sub
+
+'Package frames and core tiles behind the bars.
+Private Sub DrawGroupFrames()
+  Dim i As Long
+  If HasGroupLayout = False Then Exit Sub
+  For i = LBound(PackageRECTs) To UBound(PackageRECTs)
+    With PackageRECTs(i)
+      If .Right > .Left Then UserControl.Line (.Left, .Top)-(.Right, .Bottom), COLOR_OUTLINE, B
+    End With
+  Next
+  For i = LBound(CoreRECTs) To UBound(CoreRECTs)
+    With CoreRECTs(i)
+      If .Right > .Left Then UserControl.Line (.Left, .Top)-(.Right, .Bottom), COLOR_CONTROLS, BF
+    End With
+  Next
 End Sub
 
 Public Sub UpdateView()
@@ -350,65 +375,136 @@ Private Sub ClearCPULoads()
   Next
 End Sub
 
+'Lays out packages (stacked vertically), the core tiles of each package in a grid, and the bars of
+'each core's logical processors side by side inside its tile.
 Private Sub SetCPURECTs()
-  Dim i As Long, j As Long, c As Long
-  Dim X As Long, Y As Long, w As Long, h As Long
-  SetRowsAndCols
-  Y = ViewTop
-  w = GetCPURectSize(xyX)
-  h = GetCPURectSize(xyY)
-  For i = 1 To ViewRows
-    X = (Screen.TwipsPerPixelX * KERNEL_PIXEL_INDENT)
-    For j = 1 To ViewCols
-      c = (c + 1)
-      If c > TotalCores Then Exit Sub
-      With cpuRECTs(c)
-        .Left = X
-        .Top = Y
-        .Right = (.Left + w)
-        .Bottom = (.Top + h)
-        X = (.Right + (Screen.TwipsPerPixelX * KERNEL_PIXEL_SPACING))
-      End With
-    Next
-    Y = (cpuRECTs(c).Bottom + (Screen.TwipsPerPixelY * KERNEL_PIXEL_SPACING))
+  Dim p As Long, nPkg As Long, aX As Long, aY As Long, aW As Long, aH As Long, pH As Long
+  If TotalCores < 1 Or CPUInfo.PhysicalCores < 1 Then Exit Sub
+  nPkg = CPUInfo.Packages
+  If nPkg < 1 Then nPkg = 1
+  ReDim PackageRECTs(1 To nPkg) As RECT
+  ReDim CoreRECTs(1 To CPUInfo.PhysicalCores) As RECT
+  HasGroupLayout = True
+  aX = (Screen.TwipsPerPixelX * KERNEL_PIXEL_INDENT)
+  aY = ViewTop
+  aW = (UserControl.ScaleWidth - (aX * 2))
+  aH = (UserControl.ScaleHeight - (aY + (Screen.TwipsPerPixelY * KERNEL_PIXEL_INDENT)))
+  pH = ((aH - ((nPkg - 1) * (Screen.TwipsPerPixelY * CORE_PIXEL_GAP))) \ nPkg)
+  For p = 1 To nPkg
+    LayoutPackage p, aX, (aY + ((p - 1) * (pH + (Screen.TwipsPerPixelY * CORE_PIXEL_GAP)))), aW, pH
   Next
   SetCPUTextSize
 End Sub
 
-Private Sub SetRowsAndCols()
-  Dim tCols As Long, tRows As Long
-  ViewCols = TotalCores
-  ViewRows = 1
-  Do
-    tCols = (ViewCols / 2)
-    tRows = (ViewRows * 2)
-    If tRows > tCols Then Exit Do
-    ViewCols = tCols
-    ViewRows = tRows
-  Loop
-  tCols = (ViewCols * ViewRows)
-  If tCols < TotalCores Then ViewCols = (ViewCols + 1)
+Private Sub LayoutPackage(Pkg As Long, X As Long, Y As Long, W As Long, H As Long)
+  Dim cores() As Long, k As Long, c As Long, i As Long, b As Long, t As Long, n As Long
+  Dim tpx As Long, tpy As Long, padX As Long, padY As Long, gapX As Long, gapY As Long
+  Dim cpadX As Long, cpadY As Long, bgap As Long, nThreads As Long
+  Dim innerX As Long, innerY As Long, innerW As Long, innerH As Long
+  Dim cols As Long, rows As Long, cc As Long, rr As Long, cellW As Long, cellH As Long
+  Dim barW As Long, barH As Long, bw As Long, bh As Long, score As Long, best As Long
+  Dim gridW As Long, gridH As Long, offX As Long, startX As Long
+  ReDim cores(1 To CPUInfo.PhysicalCores) As Long
+  For c = 1 To CPUInfo.PhysicalCores
+    If CPUInfo.CorePackage(c) = Pkg Then
+      k = (k + 1)
+      cores(k) = c
+    End If
+  Next
+  If k = 0 Then Exit Sub
+  tpx = Screen.TwipsPerPixelX: tpy = Screen.TwipsPerPixelY
+  padX = (tpx * PACKAGE_PIXEL_PAD): padY = (tpy * PACKAGE_PIXEL_PAD)
+  gapX = (tpx * CORE_PIXEL_GAP): gapY = (tpy * CORE_PIXEL_GAP)
+  cpadX = (tpx * CORE_PIXEL_PAD): cpadY = (tpy * CORE_PIXEL_PAD)
+  bgap = (tpx * BAR_PIXEL_GAP)
+  nThreads = MaxThreadsPerCore
+  If nThreads < 1 Then nThreads = 1
+  innerX = (X + padX): innerY = (Y + padY)
+  innerW = (W - (padX * 2)): innerH = (H - (padY * 2))
+
+  If m_AutoSize = ViewAutoSize Then
+    'Pick the column count that gives the largest bars, keeping a bar about twice as tall as wide.
+    best = -1
+    For cc = 1 To k
+      rr = ((k + cc - 1) \ cc)
+      cellW = ((innerW - ((cc - 1) * gapX)) \ cc)
+      cellH = ((innerH - ((rr - 1) * gapY)) \ rr)
+      bw = ((cellW - (cpadX * 2) - ((nThreads - 1) * bgap)) \ nThreads)
+      bh = (cellH - (cpadY * 2))
+      If (bw > 0 And bh > 0) Then
+        score = bw
+        If (bh \ 2) < score Then score = (bh \ 2)
+        If score > best Then
+          best = score
+          cols = cc
+          barW = bw
+          barH = bh
+        End If
+      End If
+    Next
+    If best < 0 Then 'Too small to draw properly; keep the layout valid anyway.
+      cols = k: barW = tpx: barH = tpy
+    End If
+  Else
+    barW = (tpx * KERNEL_PIXEL_WIDTH)
+    barH = (tpy * KERNEL_PIXEL_HEIGHT)
+    cols = GetFixedColumns(k)
+  End If
+
+  cellW = ((nThreads * barW) + ((nThreads - 1) * bgap) + (cpadX * 2))
+  cellH = (barH + (cpadY * 2))
+  rows = ((k + cols - 1) \ cols)
+  gridW = ((cols * cellW) + ((cols - 1) * gapX))
+  gridH = ((rows * cellH) + ((rows - 1) * gapY))
+  If m_AutoSize = ViewAutoSize Then offX = ((innerW - gridW) \ 2)
+  If offX < 0 Then offX = 0
+
+  For i = 1 To k
+    c = cores(i)
+    With CoreRECTs(c)
+      .Left = (innerX + offX + (((i - 1) Mod cols) * (cellW + gapX)))
+      .Top = (innerY + (((i - 1) \ cols) * (cellH + gapY)))
+      .Right = (.Left + cellW)
+      .Bottom = (.Top + cellH)
+      n = CPUInfo.KernelsPerCore(c)
+      startX = (.Left + cpadX + (((nThreads - n) * (barW + bgap)) \ 2)) 'Center cores with fewer threads.
+      t = 0
+      For b = 0 To 31
+        If (CPUInfo.CoreMask(c) And GetMaskBit(b)) <> 0 Then
+          If (b + 1) <= TotalCores Then
+            cpuRECTs(b + 1).Left = (startX + (t * (barW + bgap)))
+            cpuRECTs(b + 1).Top = (.Top + cpadY)
+            cpuRECTs(b + 1).Right = (cpuRECTs(b + 1).Left + barW)
+            cpuRECTs(b + 1).Bottom = (cpuRECTs(b + 1).Top + barH)
+          End If
+          t = (t + 1)
+        End If
+      Next
+    End With
+  Next
+  With PackageRECTs(Pkg)
+    .Left = (innerX + offX - padX)
+    .Top = Y
+    .Right = (innerX + offX + gridW + padX)
+    .Bottom = (innerY + gridH + padY)
+  End With
 End Sub
 
-Private Function GetCPURectSize(XorY As XorY_Enum) As Long
-  If (m_AutoSize = NoAutoSize Or m_AutoSize = FixedSize) Then
-    If XorY = xyX Then
-      GetCPURectSize = (Screen.TwipsPerPixelX * KERNEL_PIXEL_WIDTH)
-    Else
-      GetCPURectSize = (Screen.TwipsPerPixelY * KERNEL_PIXEL_HEIGHT)
-    End If
-  ElseIf m_AutoSize = ViewAutoSize Then
-    Dim t As Long
-    If XorY = xyX Then
-      t = (UserControl.ScaleWidth - (Screen.TwipsPerPixelX * (KERNEL_PIXEL_INDENT * 2)))
-      t = (t - (Screen.TwipsPerPixelX * (KERNEL_PIXEL_SPACING * (ViewCols - 1))))
-      GetCPURectSize = (t / ViewCols)
-    ElseIf XorY = xyY Then
-      t = (UserControl.ScaleHeight - ((Screen.TwipsPerPixelY * KERNEL_PIXEL_INDENT) + ViewTop))
-      t = (t - (Screen.TwipsPerPixelY * (KERNEL_PIXEL_SPACING * (ViewRows - 1))))
-      GetCPURectSize = (t / ViewRows)
-    End If
-  End If
+'Column count for the fixed-size modes: about twice as many columns as rows (the old layout rule).
+Private Function GetFixedColumns(Count As Long) As Long
+  Dim tCols As Long, tRows As Long, nCols As Long, nRows As Long
+  nCols = Count
+  nRows = 1
+  Do
+    tCols = (nCols / 2)
+    tRows = (nRows * 2)
+    If tRows > tCols Then Exit Do
+    nCols = tCols
+    nRows = tRows
+  Loop
+  If (nCols * nRows) < Count Then nCols = (nCols + 1)
+  If nCols < 1 Then nCols = 1
+  GetFixedColumns = nCols
 End Function
 
 Private Sub SetCPUTextSize()
@@ -444,19 +540,25 @@ Private Sub InitCPUInfo()
 End Sub
 
 Private Sub GetCPUInfo()
-  Dim cCap As CPU_Capabilities
+  Dim cCap As CPU_Capabilities, i As Long
   FillCPUInfo
   ReDim cpuRECTs(1 To TotalCores) As RECT
   ReDim CPULoad(TotalCores - 1) As Double
   ReDim oldCPULoad(TotalCores - 1) As Double
   ReDim CPUBusy(1 To TotalCores) As Boolean
   ReDim CPUHibernating(1 To TotalCores) As Boolean
+  MaxThreadsPerCore = 1
+  For i = 1 To CPUInfo.PhysicalCores
+    If CPUInfo.KernelsPerCore(i) > MaxThreadsPerCore Then MaxThreadsPerCore = CPUInfo.KernelsPerCore(i)
+  Next
   cCap = GetCPUCapabilities()
   m_DisplayCPUName = CPUInfo.Name & " (" & GetCPUTechString(cCap) & ")"
 End Sub
 
 Private Function GetCPUTechString(TechCapabilities As CPU_Capabilities) As String
   Select Case TechCapabilities
+    Case CPU_Capabilities.ccFMA
+      GetCPUTechString = "FMA/YMM"
     Case CPU_Capabilities.ccAVX_YMM
       GetCPUTechString = "AVX/YMM"
     Case CPU_Capabilities.ccAVX
@@ -476,6 +578,14 @@ Private Function GetCPURectsTotalSize() As POINTAPI
       If .Bottom > h Then h = .Bottom
     End With
   Next
+  If HasGroupLayout = True Then
+    For i = LBound(PackageRECTs) To UBound(PackageRECTs)
+      With PackageRECTs(i)
+        If .Right > w Then w = .Right
+        If .Bottom > h Then h = .Bottom
+      End With
+    Next
+  End If
   With GetCPURectsTotalSize
     .X = w
     .Y = h
