@@ -45,6 +45,10 @@ Private Const CORE_PIXEL_GAP As Long = 6      'Space between core tiles.
 Private Const CORE_PIXEL_PAD As Long = 3      'Space between a core tile's edge and its bars.
 Private Const BAR_PIXEL_GAP As Long = 2       'Space between the bars of one core.
 
+Private Const HISTORY_STORE As Long = 1024    'Load samples kept per logical processor (one per pixel column).
+Private Const NEWEST_MIN_PX As Long = 3       'Minimum width of the newest sample's column.
+Private Const GRAPH_MIN_PX As Long = 12       'Narrower bars show only the newest sample.
+
 Private Const PDH_FMT_DOUBLE As Long = &H200
 
 Public Enum CPUView_Autosize
@@ -104,6 +108,12 @@ Private Enum ViewFont
   vfLoad = 2      'FONT_SECONDARY, FONTSIZE_SECONDARY
 End Enum
 
+Private Enum BarShade
+  bsNormal = 0
+  bsHover = 1
+  bsPressed = 2
+End Enum
+
 Dim m_AutoUpdate As Boolean
 Dim m_UpdateInterval As Long
 Dim m_AutoSize As CPUView_Autosize
@@ -114,7 +124,9 @@ Dim PackageRECTs() As RECT  'Per package: its frame.
 Dim MaxThreadsPerCore As Long
 Dim HasGroupLayout As Boolean 'CoreRECTs/PackageRECTs are allocated.
 Dim CPULoad() As Double
-Dim oldCPULoad() As Double
+Dim History() As Single     'Load history, HISTORY_STORE slots per logical processor: ((CPU - 1) * HISTORY_STORE) + slot.
+Dim HistHead As Long        'Slot the next sample goes to (the same for all processors).
+Dim HistCount As Long       'Valid samples, 0 to HISTORY_STORE.
 Dim CPUBusy() As Boolean
 Dim CPUHibernating() As Boolean
 
@@ -387,14 +399,54 @@ Private Sub FreeGDI()
 End Sub
 
 Public Sub UpdateView()
-  Dim i As Long
+  Dim HadData As Boolean
+  HadData = gHasData
   GetCPULoads
+  If HadData = False Then Exit Sub 'The first read only starts the counters.
+  AddHistorySample
+  'Every graph moves one sample to the left, so all bars are redrawn and copied to the window at once.
+  m_Batch = True
+  DrawCPURects True
+  m_Batch = False
+  PresentBars
+End Sub
+
+Private Sub AddHistorySample()
+  Dim i As Long
+  If TotalCores < 1 Then Exit Sub
   For i = 0 To (TotalCores - 1)
-    If CPULoad(i) <> oldCPULoad(i) Then
-      DrawCPURect (i + 1), True
-      oldCPULoad(i) = CPULoad(i)
-    End If
+    History((i * HISTORY_STORE) + HistHead) = CSng(CPULoad(i))
   Next
+  HistHead = ((HistHead + 1) Mod HISTORY_STORE)
+  If HistCount < HISTORY_STORE Then HistCount = (HistCount + 1)
+End Sub
+
+Private Sub ClearHistory()
+  HistHead = 0
+  HistCount = 0
+End Sub
+
+'Load of a logical processor (1-based) Age samples ago (0 = newest). Age must be below HistCount.
+Private Function GetHistoryLoad(CPUIndex As Long, Age As Long) As Single
+  GetHistoryLoad = History(((CPUIndex - 1) * HISTORY_STORE) + (((HistHead - 1) - Age + (HISTORY_STORE * 2)) Mod HISTORY_STORE))
+End Function
+
+'Copies the area covering all bars to the window.
+Private Sub PresentBars()
+  Dim i As Long, X1 As Long, Y1 As Long, X2 As Long, Y2 As Long
+  If TotalCores < 1 Then Exit Sub
+  With cpuRECTs(1)
+    X1 = .Left: Y1 = .Top: X2 = .Right: Y2 = .Bottom
+  End With
+  For i = 2 To TotalCores
+    With cpuRECTs(i)
+      If .Left < X1 Then X1 = .Left
+      If .Top < Y1 Then Y1 = .Top
+      If .Right > X2 Then X2 = .Right
+      If .Bottom > Y2 Then Y2 = .Bottom
+    End With
+  Next
+  PresentTw X1, Y1, X2, Y2
 End Sub
 
 Private Sub DrawBorderAndTitle()
@@ -438,41 +490,108 @@ Private Sub DrawCPURect(RectIndex As Long, Optional FullRedraw As Boolean = Fals
   'so FullRedraw only mattered there).
   With cpuRECTs(RectIndex)
     FillTw .Left, .Top, .Right, .Bottom, GetCPUBackColor(RectIndex)
-    If gHasData Then DrawCPUFlood RectIndex
+    If HistCount > 0 Then DrawCPUGraph RectIndex
     If m_AutoUpdate = True Then DrawCPULoadText RectIndex
     FrameTw .Left, .Top, .Right, .Bottom, GetCPUBorderColor(RectIndex)
     PresentTw .Left, .Top, .Right, .Bottom
   End With
 End Sub
 
-Private Sub DrawCPUFlood(CPUIndex As Long)
-  Dim h As Long
-  h = GetCPUFloodHeight(CPUIndex)
-  If h < 1 Then Exit Sub
+'Area graph of the load history inside the bar's frame: oldest sample left, newest right, one pixel
+'column per sample. The newest sample gets its own column(s) at the right in a brighter shade, one pixel apart.
+Private Sub DrawCPUGraph(CPUIndex As Long)
+  Dim r As RECT, gL As Long, gB As Long, gW As Long, gH As Long, nW As Long, hW As Long
+  Dim n As Long, Age As Long, lvl As Single, colH As Long, colC As Long
+  Dim runAge As Long, runW As Long, runH As Long, runC As Long
+  Dim Shade As BarShade, NewShade As BarShade
   With cpuRECTs(CPUIndex)
-    FillTw .Left, (.Bottom - h), .Right, .Bottom, GetCPUFloodColor(CPUIndex)
+    GetPxRect .Left, .Top, .Right, .Bottom, r
   End With
+  gL = (r.Left + 1)
+  gB = (r.Bottom - 1)
+  gW = ((r.Right - 1) - gL)
+  gH = (gB - (r.Top + 1))
+  If (gW < 1 Or gH < 1) Then Exit Sub
+  Shade = GetCPUShade(CPUIndex)
+  If Shade = bsPressed Then
+    NewShade = bsNormal
+  Else
+    NewShade = bsHover
+  End If
+  If gW >= GRAPH_MIN_PX Then
+    nW = (gW \ 10)
+    If nW < NEWEST_MIN_PX Then nW = NEWEST_MIN_PX
+    hW = (gW - (nW + 1))
+  Else
+    nW = gW
+    hW = 0
+  End If
+  lvl = CSng(CPULoad(CPUIndex - 1))
+  FillColumns ((gL + gW) - nW), nW, gB, GetLevelHeight(lvl, gH), GetLoadColor(lvl, NewShade)
+  If hW < 1 Then Exit Sub
+  'One pixel column per sample, no averaging: the sample before the newest is the rightmost history
+  'column, older ones go left as far as the width (or the stored history) reaches.
+  'Neighbouring columns of the same height and color are filled as one rectangle.
+  n = (HistCount - 1)
+  If n > hW Then n = hW
+  For Age = 1 To n
+    lvl = GetHistoryLoad(CPUIndex, Age)
+    colH = GetLevelHeight(lvl, gH)
+    colC = GetLoadColor(lvl, Shade)
+    If (runW > 0 And colH = runH And colC = runC) Then
+      runW = (runW + 1)
+    Else
+      If runW > 0 Then FillColumns (((gL + hW) - runAge) - (runW - 1)), runW, gB, runH, runC
+      runAge = Age
+      runW = 1
+      runH = colH
+      runC = colC
+    End If
+  Next
+  If runW > 0 Then FillColumns (((gL + hW) - runAge) - (runW - 1)), runW, gB, runH, runC
 End Sub
 
+'Fills W pixel columns from X, H pixels high, standing on Bottom (exclusive).
+Private Sub FillColumns(X As Long, W As Long, Bottom As Long, H As Long, Color As Long)
+  Dim r As RECT
+  If (W < 1 Or H < 1) Then Exit Sub
+  r.Left = X
+  r.Right = (X + W)
+  r.Top = (Bottom - H)
+  r.Bottom = Bottom
+  Call FillRect(m_MemDC, r, GetBrush(Color))
+End Sub
+
+'Height in pixels of a load level in a graph Height pixels high.
+Private Function GetLevelHeight(Load As Single, Height As Long) As Long
+  Dim h As Long
+  h = Int(((Height * Load) / 100) + 0.5)
+  If h > Height Then h = Height
+  If h < 0 Then h = 0
+  GetLevelHeight = h
+End Function
+
 Private Sub DrawCPULoadText(CPUIndex As Long)
-  Dim t As String, s As POINTAPI
+  Dim t As String, s As POINTAPI, X As Long, Y As Long, dx As Long, dy As Long, pX As Long, pY As Long
   If LoadTextSize = 0 Then Exit Sub
   t = CStr(Int(CPULoad(CPUIndex - 1)) & "%")
   s = TextSizeTw(t, vfLoad)
   With cpuRECTs(CPUIndex)
-    Call TextTw((.Left + (((.Right - .Left) - s.X) \ 2)), (.Bottom - (s.Y + (Screen.TwipsPerPixelY * 2))), t, vfLoad, COLOR_TEXT)
+    X = (.Left + (((.Right - .Left) - s.X) \ 2))
+    Y = (.Bottom - (s.Y + (Screen.TwipsPerPixelY * 2)))
   End With
+  'A one-pixel black outline keeps the text readable on top of the graph (the font is still selected).
+  pX = TwToPxX(X)
+  pY = TwToPxY(Y)
+  Call SetTextColor(m_MemDC, vbBlack)
+  For dy = -1 To 1
+    For dx = -1 To 1
+      If (dx <> 0 Or dy <> 0) Then Call TextOut(m_MemDC, (pX + dx), (pY + dy), t, Len(t))
+    Next
+  Next
+  Call SetTextColor(m_MemDC, COLOR_TEXT)
+  Call TextOut(m_MemDC, pX, pY, t, Len(t))
 End Sub
-
-Private Function GetCPUFloodHeight(CPUIndex As Long) As Long
-  Dim h As Long, r As Long
-  With cpuRECTs(CPUIndex)
-    h = (.Bottom - .Top)
-  End With
-  r = ((h / 100) * CPULoad(CPUIndex - 1))
-  If r > h Then r = h
-  GetCPUFloodHeight = r
-End Function
 
 Private Function GetCPUBorderColor(CPUIndex As Long) As Long
   If CPUHibernating(CPUIndex) = True Then
@@ -484,41 +603,41 @@ Private Function GetCPUBorderColor(CPUIndex As Long) As Long
   End If
 End Function
 
-Private Function GetCPUFloodColor(CPUIndex As Long) As Long
-  Dim cNorm As Boolean, cHov As Boolean, cClick As Boolean
+Private Function GetCPUShade(CPUIndex As Long) As BarShade
   If (m_MouseIsDown = True And m_IsPressed = True And m_PressedIndex = CPUIndex) Then
-    cClick = True
+    GetCPUShade = bsPressed
+  ElseIf (m_IsHovering = True And m_HoverIndex = CPUIndex) Then
+    GetCPUShade = bsHover
   Else
-    If (m_IsHovering = True And m_HoverIndex = CPUIndex) Then
-      cHov = True
-    Else
-      cNorm = True
-    End If
+    GetCPUShade = bsNormal
   End If
-  Select Case CPULoad(CPUIndex - 1)
+End Function
+
+Private Function GetLoadColor(Load As Single, Shade As BarShade) As Long
+  Select Case Load
     Case Is >= 90
-      If cClick = True Then
-        GetCPUFloodColor = COLOR_RED_PRESSED
-      ElseIf cHov = True Then
-        GetCPUFloodColor = COLOR_RED_HOVER
+      If Shade = bsPressed Then
+        GetLoadColor = COLOR_RED_PRESSED
+      ElseIf Shade = bsHover Then
+        GetLoadColor = COLOR_RED_HOVER
       Else
-        GetCPUFloodColor = COLOR_RED
+        GetLoadColor = COLOR_RED
       End If
     Case Is >= 70
-      If cClick = True Then
-        GetCPUFloodColor = COLOR_YELLOW_PRESSED
-      ElseIf cHov = True Then
-        GetCPUFloodColor = COLOR_YELLOW_HOVER
+      If Shade = bsPressed Then
+        GetLoadColor = COLOR_YELLOW_PRESSED
+      ElseIf Shade = bsHover Then
+        GetLoadColor = COLOR_YELLOW_HOVER
       Else
-        GetCPUFloodColor = COLOR_YELLOW
+        GetLoadColor = COLOR_YELLOW
       End If
     Case Else
-      If cClick = True Then
-        GetCPUFloodColor = COLOR_GREEN_PRESSED
-      ElseIf cHov = True Then
-        GetCPUFloodColor = COLOR_GREEN_HOVER
+      If Shade = bsPressed Then
+        GetLoadColor = COLOR_GREEN_PRESSED
+      ElseIf Shade = bsHover Then
+        GetLoadColor = COLOR_GREEN_HOVER
       Else
-        GetCPUFloodColor = COLOR_GREEN
+        GetLoadColor = COLOR_GREEN
       End If
   End Select
 End Function
@@ -746,7 +865,7 @@ Private Sub GetCPUInfo()
   FillCPUInfo
   ReDim cpuRECTs(1 To TotalCores) As RECT
   ReDim CPULoad(TotalCores - 1) As Double
-  ReDim oldCPULoad(TotalCores - 1) As Double
+  ReDim History(0 To ((TotalCores * HISTORY_STORE) - 1)) As Single
   ReDim CPUBusy(1 To TotalCores) As Boolean
   ReDim CPUHibernating(1 To TotalCores) As Boolean
   MaxThreadsPerCore = 1
@@ -814,6 +933,7 @@ End Sub
 Private Sub ShiftAutoUpdate()
   gHasData = False
   ClearCPULoads
+  ClearHistory
   If m_AutoUpdate = True Then
     StartUpdateTimer
   Else

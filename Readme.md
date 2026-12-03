@@ -1,4 +1,4 @@
-# CPU-Stress Tool (1.3.1)
+# CPU-Stress Tool (1.4.0)
 
 A small and portable CPU stress tool with full user-control over each logical processor.
 
@@ -25,6 +25,11 @@ A small and portable CPU stress tool with full user-control over each logical pr
     - Systems with active thermal monitoring
 
 ## Recent changes:  
+(1.4.0):  
+- With Active Monitoring on, each logical processor shows a load history graph: one reading per pixel
+  column, as many as fit in the bar, oldest on the left. The newest reading stands apart on the right in
+  a brighter shade, with the percentage (outlined for readability) on top.
+  
 (1.3.1):  
 - The CPU view now draws with the Windows GDI on an off-screen bitmap instead of VB's drawing methods
   (resizing is about 25% faster; the view looks the same).
