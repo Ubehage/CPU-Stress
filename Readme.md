@@ -1,4 +1,4 @@
-# CPU-Stress Tool (1.5.0)
+# CPU-Stress Tool (1.5.1)
 
 A small and portable CPU stress tool with full user-control over each logical processor.
 
@@ -66,6 +66,9 @@ loop:                        ; runs again and again
     - Systems with active thermal monitoring
 
 ## Recent changes:  
+(1.5.1):  
+- The right-click menu of the processors now has the program's own dark look.
+  
 (1.5.0):  
 - New: scripts. A built-in editor and assembler for your own stress code ("Script..." button), with
   open and save as `.ucs` files. See "Scripts" above.

@@ -71,6 +71,7 @@ Global ExitNow As Boolean
 
 Global IsRunningInIDE As Boolean
 Global ScriptEditorLoaded As Boolean  'frmScript is loaded (asking the form itself would load it).
+Global MenuFormLoaded As Boolean      'frmMenu is loaded.
 
 Sub Main()
   IsRunningInIDE = IsInIDE()

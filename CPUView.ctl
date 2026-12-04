@@ -192,6 +192,10 @@ Public Property Get CPUIsHibernating(Index As Long) As Boolean
   If (Index < 1 Or Index > TotalCores) Then Exit Property
   CPUIsHibernating = CPUHibernating(Index)
 End Property
+'The control's window (the popup menu needs it: a click on the view only closes the menu).
+Public Property Get hWnd() As Long
+  hWnd = UserControl.hWnd
+End Property
 Public Property Get CPUHasScript(Index As Long) As Boolean
   If (Index < 1 Or Index > TotalCores) Then Exit Property
   CPUHasScript = CPUScript(Index)

@@ -197,22 +197,11 @@ Option Explicit
 Private Const STATUS_TEXT As String = "%p% active processes."
 Private Const MAX_UPDATE_INTERVAL As Long = 60000
 
-'The right-click menu of the CPU view (Windows' own popup menu, no component).
-Private Const MF_STRING As Long = &H0&
-Private Const MF_CHECKED As Long = &H8&
-Private Const MF_SEPARATOR As Long = &H800&
-Private Const TPM_RIGHTBUTTON As Long = &H2&
-Private Const TPM_NONOTIFY As Long = &H80&
-Private Const TPM_RETURNCMD As Long = &H100&
+'Item numbers of the right-click menu of the CPU view (frmMenu).
 Private Const MENU_BUILTIN As Long = 1
 Private Const MENU_OPEN As Long = 2
 Private Const MENU_SCRIPT_FIRST As Long = 100   'Menu id of library entry n is MENU_SCRIPT_FIRST + n.
 
-Private Declare Function CreatePopupMenu Lib "user32" () As Long
-Private Declare Function AppendMenu Lib "user32" Alias "AppendMenuA" (ByVal hMenu As Long, ByVal wFlags As Long, ByVal wIDNewItem As Long, ByVal lpNewItem As String) As Long
-Private Declare Function TrackPopupMenu Lib "user32" (ByVal hMenu As Long, ByVal wFlags As Long, ByVal X As Long, ByVal Y As Long, ByVal nReserved As Long, ByVal hWnd As Long, lprc As Any) As Long
-Private Declare Function DestroyMenu Lib "user32" (ByVal hMenu As Long) As Long
-Private Declare Function SetForegroundWindow Lib "user32" (ByVal hWnd As Long) As Long
 
 Dim o_OnTop As Boolean
 Dim o_LiveUpdate As Boolean
@@ -229,10 +218,13 @@ Dim WithEvents StatusTimer As CPUTimer
 Attribute StatusTimer.VB_VarHelpID = -1
 
 'The right-click menu is shown from a timer, a moment after the click: the CPU view reports the click
-'from inside the mouse module's window procedure, and a menu's own message loop does not belong there.
+'from inside the mouse module's window procedure, and opening a window that takes the focus and the
+'mouse capture does not belong there.
 Dim WithEvents MenuTimer As CPUTimer
 Attribute MenuTimer.VB_VarHelpID = -1
 Dim MenuSlot As Long
+Dim WithEvents PopMenu As frmMenu  'The menu window; its Chosen event arrives in PopMenu_Chosen.
+Attribute PopMenu.VB_VarHelpID = -1
 
 Friend Sub SetForm()
   SetInitialValues
@@ -265,33 +257,36 @@ Friend Sub RefreshScriptState()
   ShowRunsText
 End Sub
 
-'The right-click menu of a processor's bar: which stress code this processor runs.
+'The right-click menu of a processor's bar: which stress code this processor runs. The menu window
+'(frmMenu) answers through PopMenu_Chosen.
 Private Sub ShowScriptMenu(ByVal Slot As Long)
-  Dim hMenu As Long, i As Long, n As Long, current As Long, flags As Long, p As POINTAPI, cmd As Long
-  Dim fileName As String, errText As String, errLine As Long
+  Dim i As Long, n As Long, current As Long
   If (Slot < 1) Or (Slot > TotalCores) Then Exit Sub
+  If PopMenu Is Nothing Then Set PopMenu = frmMenu
   current = GetSharedScriptAssignment(Slot)
-  hMenu = CreatePopupMenu()
-  If hMenu = 0 Then Exit Sub
-  If current = 0 Then flags = MF_CHECKED Else flags = 0
-  Call AppendMenu(hMenu, (MF_STRING Or flags), MENU_BUILTIN, "Built-in")
+  PopMenu.MenuClear
+  PopMenu.MenuAdd "Built-in", MENU_BUILTIN, (current = 0)
   For i = 1 To SHAREDSCRIPT_ENTRIES
     If ScriptIsLoaded(i) = True Then
-      If n = 0 Then Call AppendMenu(hMenu, MF_SEPARATOR, 0, vbNullString)
+      If n = 0 Then PopMenu.MenuAddSeparator
       n = (n + 1)
-      If current = i Then flags = MF_CHECKED Else flags = 0
-      Call AppendMenu(hMenu, (MF_STRING Or flags), (MENU_SCRIPT_FIRST + i), Replace$(ScriptTitleOf(i), "&", "&&"))
+      PopMenu.MenuAdd ScriptTitleOf(i), (MENU_SCRIPT_FIRST + i), (current = i)
     End If
   Next
-  Call AppendMenu(hMenu, MF_SEPARATOR, 0, vbNullString)
-  Call AppendMenu(hMenu, MF_STRING, MENU_OPEN, "Open script...")
-  Call GetCursorPos(p)
-  Call SetForegroundWindow(Me.hWnd)   'Without this the menu does not close on a click elsewhere.
-  cmd = TrackPopupMenu(hMenu, (TPM_RETURNCMD Or TPM_RIGHTBUTTON Or TPM_NONOTIFY), p.X, p.Y, 0, Me.hWnd, ByVal 0&)
-  Call DestroyMenu(hMenu)
-  Select Case cmd
+  PopMenu.MenuAddSeparator
+  PopMenu.MenuAdd "Open script...", MENU_OPEN
+  'A click outside the menu goes on to what is under it (the close button, the other buttons), but not
+  'to the CPU view: there it would start or stop a processor.
+  PopMenu.KeepClickFrom = CPUView1.hWnd
+  PopMenu.MenuShow Me
+End Sub
+
+'The user chose an item of the right-click menu for processor MenuSlot.
+Private Sub PopMenu_Chosen(ByVal Id As Long)
+  Dim i As Long, fileName As String, errText As String, errLine As Long
+  Select Case Id
     Case MENU_BUILTIN
-      ScriptAssign Slot, 0
+      ScriptAssign MenuSlot, 0
     Case MENU_OPEN
       fileName = ScriptAskFileName(Me.hWnd, False, "")
       If fileName = "" Then Exit Sub
@@ -301,9 +296,9 @@ Private Sub ShowScriptMenu(ByVal Slot As Long)
         MsgBox ScriptFileTitle(fileName) & vbCrLf & vbCrLf & errText, vbOKOnly Or vbExclamation, "Script - " & GetApplicationName
         Exit Sub
       End If
-      ScriptAssign Slot, i
+      ScriptAssign MenuSlot, i
     Case Is > MENU_SCRIPT_FIRST
-      ScriptAssign Slot, (cmd - MENU_SCRIPT_FIRST)
+      ScriptAssign MenuSlot, (Id - MENU_SCRIPT_FIRST)
     Case Else
       Exit Sub
   End Select
@@ -639,6 +634,8 @@ End Sub
 
 Private Sub Form_Unload(Cancel As Integer)
   If ScriptEditorLoaded = True Then Unload frmScript
+  Set PopMenu = Nothing
+  If MenuFormLoaded = True Then Unload frmMenu
   If Not MenuTimer Is Nothing Then
     MenuTimer.Enabled = False
     Set MenuTimer = Nothing
