@@ -25,6 +25,8 @@ Attribute VB_PredeclaredId = False
 Attribute VB_Exposed = False
 Option Explicit
 
+Implements IMouseClient
+
 Private Const PROPNAME_VALUE As String = "Value"
 Private Const PROPNAME_CAPTION As String = "Caption"
 Private Const PROPNAME_ENABLED As String = "Enabled"
@@ -42,6 +44,7 @@ Dim m_IsPressed As Boolean
 Dim m_MouseIsDown As Boolean
 Dim m_KeyIsDown As Boolean
 Dim m_HasFocus As Boolean
+Dim m_MouseModule As Boolean 'modMouse handles the mouse (False in the IDE: the UserControl_Mouse* code below does).
 
 Dim BoxRect As RECT
 Dim TextRect As RECT
@@ -269,7 +272,54 @@ Private Sub UserControl_InitProperties()
   m_Enabled = True
 End Sub
 
+'--- Mouse through modMouse ---
+
+Private Sub IMouseClient_MouseEnter()
+  If m_Enabled = False Then Exit Sub
+  m_Hovering = True
+  Refresh
+End Sub
+
+Private Sub IMouseClient_MouseExit()
+  If m_Hovering = False Then Exit Sub
+  m_Hovering = False
+  Refresh
+End Sub
+
+Private Sub IMouseClient_MouseMove(ByVal X As Long, ByVal Y As Long)
+End Sub
+
+Private Sub IMouseClient_MouseDown(ByVal MouseButton As MouseClientButton, ByVal X As Long, ByVal Y As Long)
+  If m_Enabled = False Then Exit Sub
+  If (MouseButton <> mcbLeft Or m_MouseIsDown = True) Then Exit Sub
+  m_MouseIsDown = True
+  m_IsPressed = True
+  Refresh
+End Sub
+
+Private Sub IMouseClient_MouseUp(ByVal MouseButton As MouseClientButton, ByVal X As Long, ByVal Y As Long)
+  If (MouseButton <> mcbLeft Or m_MouseIsDown = False) Then Exit Sub
+  m_MouseIsDown = False
+  m_IsPressed = False
+  Refresh
+End Sub
+
+Private Sub IMouseClient_Click()
+  If m_Enabled = False Then Exit Sub
+  DoTheClick
+  Refresh
+End Sub
+
+Private Sub RegisterMouse()
+  If m_MouseModule = True Then Exit Sub
+  If UserControl.Ambient.UserMode = False Then Exit Sub
+  m_MouseModule = MouseRegister(UserControl.hWnd, Me)
+End Sub
+
+'--- Own mouse handling, used when modMouse is not available (IDE) ---
+
 Private Sub UserControl_MouseDown(Button As Integer, Shift As Integer, X As Single, Y As Single)
+  If m_MouseModule = True Then Exit Sub
   If m_Enabled = False Then Exit Sub
   If (Button = vbLeftButton And m_MouseIsDown = False) Then
     m_MouseIsDown = True
@@ -279,6 +329,7 @@ Private Sub UserControl_MouseDown(Button As Integer, Shift As Integer, X As Sing
 End Sub
 
 Private Sub UserControl_MouseMove(Button As Integer, Shift As Integer, X As Single, Y As Single)
+  If m_MouseModule = True Then Exit Sub
   If m_Enabled = False Then Exit Sub
   StartHover
   If m_IsCapturing = False Then Exit Sub
@@ -286,6 +337,7 @@ Private Sub UserControl_MouseMove(Button As Integer, Shift As Integer, X As Sing
 End Sub
 
 Private Sub UserControl_MouseUp(Button As Integer, Shift As Integer, X As Single, Y As Single)
+  If m_MouseModule = True Then Exit Sub
   If m_Enabled = False Then Exit Sub
   Dim HadCapture As Boolean
   If (Button = vbLeftButton And m_MouseIsDown = True) Then
@@ -305,6 +357,11 @@ Private Sub UserControl_ReadProperties(PropBag As PropertyBag)
   m_Caption = PropBag.ReadProperty(PROPNAME_CAPTION, "CheckBox")
   m_Value = PropBag.ReadProperty(PROPNAME_VALUE, vbUnchecked)
   m_Enabled = PropBag.ReadProperty(PROPNAME_ENABLED, True)
+  RegisterMouse
+End Sub
+
+Private Sub UserControl_Terminate()
+  If m_MouseModule = True Then MouseUnregister UserControl.hWnd
 End Sub
 
 Private Sub UserControl_Resize()

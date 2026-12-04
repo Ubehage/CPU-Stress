@@ -27,6 +27,8 @@ Attribute VB_PredeclaredId = False
 Attribute VB_Exposed = False
 Option Explicit
 
+Implements IMouseClient
+
 Private Const PROPNAME_AUTOUPDATE As String = "AutoUpdate"
 Private Const PROPNAME_UPDATEINTERVAL As String = "UpdateInterval"
 Private Const PROPNAME_AUTOSIZE As String = "AutoSize"
@@ -140,6 +142,8 @@ Dim m_HoverIndex As Long
 Dim m_IsPressed As Boolean
 Dim m_MouseIsDown As Boolean
 Dim m_PressedIndex As Long
+Dim m_ReleasedIndex As Long  'Bar under the cursor at the last MouseUp from modMouse.
+Dim m_MouseModule As Boolean 'modMouse handles the mouse (False in the IDE: the UserControl_Mouse* code below does).
 
 Dim m_DisplayCPUName As String
 
@@ -955,11 +959,17 @@ Private Sub KillUpdateTimer()
 End Sub
 
 Private Function GetCPUIndexFromMousePos() As Long
-  Dim i As Long, p As POINTAPI, r As Long
+  Dim p As POINTAPI
   Call GetCursorPos(p)
   Call ScreenToClient(UserControl.hWnd, p)
-  p.X = (p.X * Screen.TwipsPerPixelX)
-  p.Y = (p.Y * Screen.TwipsPerPixelY)
+  GetCPUIndexFromMousePos = GetCPUIndexAt(p.X, p.Y)
+End Function
+
+'Bar (1-based) at a point in client pixels, 0 if none.
+Private Function GetCPUIndexAt(ByVal X As Long, ByVal Y As Long) As Long
+  Dim i As Long, p As POINTAPI, r As Long
+  p.X = (X * Screen.TwipsPerPixelX)
+  p.Y = (Y * Screen.TwipsPerPixelY)
   For i = 1 To TotalCores
     With cpuRECTs(i)
       If (p.X >= .Left And p.X <= .Right) Then
@@ -970,8 +980,60 @@ Private Function GetCPUIndexFromMousePos() As Long
       End If
     End With
   Next
-  GetCPUIndexFromMousePos = r
+  GetCPUIndexAt = r
 End Function
+
+'--- Mouse through modMouse ---
+
+Private Sub IMouseClient_MouseEnter()
+End Sub
+
+Private Sub IMouseClient_MouseExit()
+  Dim t As Long
+  m_IsHovering = False
+  t = m_HoverIndex
+  m_HoverIndex = 0
+  DrawCPURect t
+End Sub
+
+Private Sub IMouseClient_MouseMove(ByVal X As Long, ByVal Y As Long)
+  Dim hIndex As Long, t As Long
+  hIndex = GetCPUIndexAt(X, Y)
+  m_IsHovering = True
+  If hIndex = m_HoverIndex Then Exit Sub
+  t = m_HoverIndex
+  m_HoverIndex = hIndex
+  DrawCPURect t
+  DrawCPURect m_HoverIndex
+End Sub
+
+Private Sub IMouseClient_MouseDown(ByVal MouseButton As MouseClientButton, ByVal X As Long, ByVal Y As Long)
+  If (MouseButton <> mcbLeft Or m_MouseIsDown = True) Then Exit Sub
+  m_MouseIsDown = True
+  m_IsPressed = True
+  m_PressedIndex = GetCPUIndexAt(X, Y)
+  DrawCPURect m_PressedIndex
+End Sub
+
+Private Sub IMouseClient_MouseUp(ByVal MouseButton As MouseClientButton, ByVal X As Long, ByVal Y As Long)
+  If (MouseButton <> mcbLeft Or m_MouseIsDown = False) Then Exit Sub
+  m_MouseIsDown = False
+  m_IsPressed = False
+  m_ReleasedIndex = GetCPUIndexAt(X, Y)
+  DrawCPURect m_PressedIndex
+End Sub
+
+Private Sub IMouseClient_Click()
+  If (m_PressedIndex > 0 And m_ReleasedIndex = m_PressedIndex) Then RaiseEvent Click(m_PressedIndex)
+End Sub
+
+Private Sub RegisterMouse()
+  If m_MouseModule = True Then Exit Sub
+  If UserControl.Ambient.UserMode = False Then Exit Sub
+  m_MouseModule = MouseRegister(UserControl.hWnd, Me)
+End Sub
+
+'--- Own mouse handling, used when modMouse is not available (IDE) ---
 
 Private Sub StartHover(Optional DoNotRefresh As Boolean = False, Optional ForceRefresh As Boolean = False)
   Dim hIndex As Long, t As Long, r As Boolean
@@ -1029,6 +1091,7 @@ Private Sub UserControl_InitProperties()
 End Sub
 
 Private Sub UserControl_MouseDown(Button As Integer, Shift As Integer, X As Single, Y As Single)
+  If m_MouseModule = True Then Exit Sub
   If Button = vbLeftButton Then
     If IsCursorOnWindow(UserControl.hWnd) Then
       m_MouseIsDown = True
@@ -1040,6 +1103,7 @@ Private Sub UserControl_MouseDown(Button As Integer, Shift As Integer, X As Sing
 End Sub
 
 Private Sub UserControl_MouseMove(Button As Integer, Shift As Integer, X As Single, Y As Single)
+  If m_MouseModule = True Then Exit Sub
   StartHover
   If m_IsCapturing = False Then Exit Sub
   If IsCursorOnWindow(UserControl.hWnd, m_MouseIsDown) = False Then EndHover
@@ -1047,6 +1111,7 @@ End Sub
 
 Private Sub UserControl_MouseUp(Button As Integer, Shift As Integer, X As Single, Y As Single)
   Dim HadCapture As Boolean
+  If m_MouseModule = True Then Exit Sub
   If (Button = vbLeftButton And m_MouseIsDown = True) Then
     HadCapture = m_IsCapturing
     m_MouseIsDown = False
@@ -1065,6 +1130,7 @@ Private Sub UserControl_ReadProperties(PropBag As PropertyBag)
   m_UpdateInterval = PropBag.ReadProperty(PROPNAME_UPDATEINTERVAL, CPU_UPDATE_INTERVAL)
   m_AutoSize = PropBag.ReadProperty(PROPNAME_AUTOSIZE, CPUView_Autosize.ViewAutoSize)
   DoAutoSize
+  RegisterMouse
 End Sub
 
 Private Sub UserControl_Resize()
@@ -1087,6 +1153,7 @@ End Sub
 
 Private Sub UserControl_Terminate()
   KillUpdateTimer
+  If m_MouseModule = True Then MouseUnregister UserControl.hWnd
   FreeGDI
   If gOpen = True Then
     Call PdhCloseQuery(gQuery)

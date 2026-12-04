@@ -1,4 +1,4 @@
-# CPU-Stress Tool (1.4.0)
+# CPU-Stress Tool (1.4.1)
 
 A small and portable CPU stress tool with full user-control over each logical processor.
 
@@ -25,6 +25,11 @@ A small and portable CPU stress tool with full user-control over each logical pr
     - Systems with active thermal monitoring
 
 ## Recent changes:  
+(1.4.1):  
+- New central mouse handling for the buttons, check boxes and the CPU view: a double-click now counts
+  as two clicks (the second one was lost), and a control no longer stays highlighted when another
+  window opens over it.
+  
 (1.4.0):  
 - With Active Monitoring on, each logical processor shows a load history graph: one reading per pixel
   column, as many as fit in the bar, oldest on the left. The newest reading stands apart on the right in
