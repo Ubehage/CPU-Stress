@@ -131,6 +131,7 @@ Dim HistHead As Long        'Slot the next sample goes to (the same for all proc
 Dim HistCount As Long       'Valid samples, 0 to HISTORY_STORE.
 Dim CPUBusy() As Boolean
 Dim CPUHibernating() As Boolean
+Dim CPUScript() As Boolean    'The processor has a user script assigned: its bar gets the "S" tag.
 
 Dim ViewCols As Long
 Dim ViewRows As Long
@@ -143,6 +144,7 @@ Dim m_IsPressed As Boolean
 Dim m_MouseIsDown As Boolean
 Dim m_PressedIndex As Long
 Dim m_ReleasedIndex As Long  'Bar under the cursor at the last MouseUp from modMouse.
+Dim m_RightIndex As Long     'Bar under the cursor when the right button went down.
 Dim m_MouseModule As Boolean 'modMouse handles the mouse (False in the IDE: the UserControl_Mouse* code below does).
 
 Dim m_DisplayCPUName As String
@@ -171,6 +173,7 @@ Dim WithEvents UpdateTimer As CPUTimer
 Attribute UpdateTimer.VB_VarHelpID = -1
 
 Public Event Click(Index As Long)
+Public Event RightClick(Index As Long)  'Right button pressed and released on the same bar.
 
 Public Property Get AutoUpdate() As Boolean
   AutoUpdate = m_AutoUpdate
@@ -188,6 +191,10 @@ End Property
 Public Property Get CPUIsHibernating(Index As Long) As Boolean
   If (Index < 1 Or Index > TotalCores) Then Exit Property
   CPUIsHibernating = CPUHibernating(Index)
+End Property
+Public Property Get CPUHasScript(Index As Long) As Boolean
+  If (Index < 1 Or Index > TotalCores) Then Exit Property
+  CPUHasScript = CPUScript(Index)
 End Property
 Public Property Let AutoUpdate(New_AutoUpdate As Boolean)
   If m_AutoUpdate = New_AutoUpdate Then Exit Property
@@ -217,6 +224,13 @@ Public Property Let CPUIsHibernating(Index As Long, New_Hibernating As Boolean)
   If (Index < 1 Or Index > TotalCores) Then Exit Property
   If CPUHibernating(Index) = New_Hibernating Then Exit Property
   CPUHibernating(Index) = New_Hibernating
+  DrawCPURect Index
+End Property
+
+Public Property Let CPUHasScript(Index As Long, New_HasScript As Boolean)
+  If (Index < 1 Or Index > TotalCores) Then Exit Property
+  If CPUScript(Index) = New_HasScript Then Exit Property
+  CPUScript(Index) = New_HasScript
   DrawCPURect Index
 End Property
 
@@ -496,6 +510,7 @@ Private Sub DrawCPURect(RectIndex As Long, Optional FullRedraw As Boolean = Fals
     FillTw .Left, .Top, .Right, .Bottom, GetCPUBackColor(RectIndex)
     If HistCount > 0 Then DrawCPUGraph RectIndex
     If m_AutoUpdate = True Then DrawCPULoadText RectIndex
+    If CPUScript(RectIndex) = True Then DrawScriptTag RectIndex
     FrameTw .Left, .Top, .Right, .Bottom, GetCPUBorderColor(RectIndex)
     PresentTw .Left, .Top, .Right, .Bottom
   End With
@@ -595,6 +610,32 @@ Private Sub DrawCPULoadText(CPUIndex As Long)
   Next
   Call SetTextColor(m_MemDC, COLOR_TEXT)
   Call TextOut(m_MemDC, pX, pY, t, Len(t))
+End Sub
+
+'A small blue tag with an "S" in the top right corner of a bar: this processor runs a user script.
+'A bar too narrow for the letter gets a plain blue square.
+Private Sub DrawScriptTag(CPUIndex As Long)
+  Dim r As RECT, t As RECT, s As GDI_SIZE
+  With cpuRECTs(CPUIndex)
+    GetPxRect .Left, .Top, .Right, .Bottom, r
+  End With
+  SelectViewFont vfLoad
+  Call GetTextExtentPoint32(m_MemDC, "S", 1, s)
+  If ((r.Right - r.Left) >= (s.cx + 10)) And ((r.Bottom - r.Top) >= (s.cy + 6)) Then
+    t.Right = (r.Right - 2)
+    t.Left = (t.Right - (s.cx + 4))
+    t.Top = (r.Top + 2)
+    t.Bottom = (t.Top + s.cy)
+    Call FillRect(m_MemDC, t, GetBrush(COLOR_SCRIPT_TAG))
+    Call SetTextColor(m_MemDC, vbWhite)
+    Call TextOut(m_MemDC, (t.Left + 2), t.Top, "S", 1)
+  ElseIf ((r.Right - r.Left) >= 7) And ((r.Bottom - r.Top) >= 7) Then
+    t.Right = (r.Right - 1)
+    t.Left = (t.Right - 4)
+    t.Top = (r.Top + 1)
+    t.Bottom = (t.Top + 4)
+    Call FillRect(m_MemDC, t, GetBrush(COLOR_SCRIPT_TAG))
+  End If
 End Sub
 
 Private Function GetCPUBorderColor(CPUIndex As Long) As Long
@@ -872,6 +913,7 @@ Private Sub GetCPUInfo()
   ReDim History(0 To ((TotalCores * HISTORY_STORE) - 1)) As Single
   ReDim CPUBusy(1 To TotalCores) As Boolean
   ReDim CPUHibernating(1 To TotalCores) As Boolean
+  ReDim CPUScript(1 To TotalCores) As Boolean
   MaxThreadsPerCore = 1
   For i = 1 To CPUInfo.PhysicalCores
     If CPUInfo.KernelsPerCore(i) > MaxThreadsPerCore Then MaxThreadsPerCore = CPUInfo.KernelsPerCore(i)
@@ -1008,6 +1050,7 @@ Private Sub IMouseClient_MouseMove(ByVal X As Long, ByVal Y As Long)
 End Sub
 
 Private Sub IMouseClient_MouseDown(ByVal MouseButton As MouseClientButton, ByVal X As Long, ByVal Y As Long)
+  If MouseButton = mcbRight Then m_RightIndex = GetCPUIndexAt(X, Y)
   If (MouseButton <> mcbLeft Or m_MouseIsDown = True) Then Exit Sub
   m_MouseIsDown = True
   m_IsPressed = True
@@ -1016,6 +1059,11 @@ Private Sub IMouseClient_MouseDown(ByVal MouseButton As MouseClientButton, ByVal
 End Sub
 
 Private Sub IMouseClient_MouseUp(ByVal MouseButton As MouseClientButton, ByVal X As Long, ByVal Y As Long)
+  If MouseButton = mcbRight Then
+    If (m_RightIndex > 0) And (GetCPUIndexAt(X, Y) = m_RightIndex) Then RaiseEvent RightClick(m_RightIndex)
+    m_RightIndex = 0
+    Exit Sub
+  End If
   If (MouseButton <> mcbLeft Or m_MouseIsDown = False) Then Exit Sub
   m_MouseIsDown = False
   m_IsPressed = False
@@ -1112,6 +1160,10 @@ End Sub
 Private Sub UserControl_MouseUp(Button As Integer, Shift As Integer, X As Single, Y As Single)
   Dim HadCapture As Boolean
   If m_MouseModule = True Then Exit Sub
+  If Button = vbRightButton Then  'IDE fallback: no check that the button went down on the same bar.
+    If GetCPUIndexFromMousePos() > 0 Then RaiseEvent RightClick(GetCPUIndexFromMousePos())
+    Exit Sub
+  End If
   If (Button = vbLeftButton And m_MouseIsDown = True) Then
     HadCapture = m_IsCapturing
     m_MouseIsDown = False

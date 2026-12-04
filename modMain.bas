@@ -49,6 +49,7 @@ Global Const COLOR_RED As Long = 4539862
 Global Const COLOR_RED_HOVER As Long = 6513642
 Global Const COLOR_RED_PRESSED As Long = 3223992
 Global Const COLOR_RED_DISABLED As Long = 6776730
+Global Const COLOR_SCRIPT_TAG As Long = &HD07F2F  'Blue tag on a processor that runs a user script.
 Global Const COLOR_OUTLINE As Long = 3815994
 Global Const COLOR_OUTLINE_LIGHT As Long = 7368816
 
@@ -69,6 +70,7 @@ Global ChangedByCode As Boolean
 Global ExitNow As Boolean
 
 Global IsRunningInIDE As Boolean
+Global ScriptEditorLoaded As Boolean  'frmScript is loaded (asking the form itself would load it).
 
 Sub Main()
   IsRunningInIDE = IsInIDE()
@@ -109,6 +111,7 @@ Private Function Start() As Start_Code
       UnloadAll
       Exit Function
     End If
+    Call ClearAllSharedScripts  'No user script is active until the user chooses one.
     Start = scMainWindow
   End If
 End Function

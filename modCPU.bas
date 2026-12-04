@@ -174,6 +174,57 @@ Public Function GetCPUCapabilities() As CPU_Capabilities
   End If
 End Function
 
+'What this CPU and Windows can run, as the ASMF_* bits of modAsm: a user script may run only if all
+'its ASM_RESULT.Features bits are set here. AVX, AVX2 and FMA also need Windows to save the YMM state.
+Public Function GetCPUScriptFeatures() As Long
+  Dim cpuCode() As Byte, r As CPUID_Result
+  Dim f As Long, maxLeaf As Long, maxExt As Long, avxOK As Boolean
+  'The CPUID helper of GetCPUCapabilities: leaf in hWnd, result block in msg, ECX (subleaf) = 0.
+  cpuCode = SplitAssemblyBytes("55 89 E5 53 57 8B 45 08 8B 7D 0C 31 C9 0F A2 89 07 89 5F 04 89 4F 08 89 57 0C 5F 5B 5D C2 10 00")
+  AllowAssemblyExecution cpuCode()
+  Call CallWindowProc(VarPtr(cpuCode(0)), 0, VarPtr(r), 0, 0)
+  maxLeaf = r.dwEAX
+  Call CallWindowProc(VarPtr(cpuCode(0)), 1, VarPtr(r), 0, 0)
+  If (r.dwEDX And &H1&) <> 0 Then f = (f Or ASMF_X87)             'EDX bit 0
+  If (r.dwEDX And &H8000&) <> 0 Then f = (f Or ASMF_CMOV)         'bit 15
+  If (r.dwEDX And &H2000000) <> 0 Then f = (f Or ASMF_SSE)        'bit 25
+  If (r.dwEDX And &H4000000) <> 0 Then f = (f Or ASMF_SSE2)       'bit 26
+  If (r.dwECX And &H1&) <> 0 Then f = (f Or ASMF_SSE3)            'ECX bit 0
+  If (r.dwECX And &H2&) <> 0 Then f = (f Or ASMF_PCLMUL)          'bit 1
+  If (r.dwECX And &H200&) <> 0 Then f = (f Or ASMF_SSSE3)         'bit 9
+  If (r.dwECX And &H80000) <> 0 Then f = (f Or ASMF_SSE41)        'bit 19
+  If (r.dwECX And &H100000) <> 0 Then f = (f Or ASMF_SSE42)       'bit 20
+  If (r.dwECX And &H800000) <> 0 Then f = (f Or ASMF_POPCNT)      'bit 23
+  If (r.dwECX And &H2000000) <> 0 Then f = (f Or ASMF_AES)        'bit 25
+  If (r.dwECX And &H40000000) <> 0 Then f = (f Or ASMF_RDRAND)    'bit 30
+  'AVX (bit 28) counts only with OSXSAVE (bit 27) and the YMM state enabled in XCR0.
+  If (r.dwECX And &H18000000) = &H18000000 Then avxOK = IsYMMEnabled()
+  If avxOK = True Then
+    f = (f Or ASMF_AVX)
+    If (r.dwECX And &H1000&) <> 0 Then f = (f Or ASMF_FMA)        'bit 12
+  End If
+  If maxLeaf >= 7 Then
+    Call CallWindowProc(VarPtr(cpuCode(0)), 7, VarPtr(r), 0, 0)
+    If (r.dwEBX And &H8&) <> 0 Then f = (f Or ASMF_BMI1)          'EBX bit 3
+    If (r.dwEBX And &H100&) <> 0 Then f = (f Or ASMF_BMI2)        'bit 8
+    If (r.dwEBX And &H40000) <> 0 Then f = (f Or ASMF_RDSEED)     'bit 18
+    If (r.dwEBX And &H80000) <> 0 Then f = (f Or ASMF_ADX)        'bit 19
+    If avxOK = True Then
+      If (r.dwEBX And &H20&) <> 0 Then f = (f Or ASMF_AVX2)       'bit 5
+    End If
+  End If
+  'Extended leaves: both numbers have the top bit set, so the signed comparison is right.
+  Call CallWindowProc(VarPtr(cpuCode(0)), &H80000000, VarPtr(r), 0, 0)
+  maxExt = r.dwEAX
+  If (maxExt And &H80000000) <> 0 Then
+    If maxExt >= &H80000001 Then
+      Call CallWindowProc(VarPtr(cpuCode(0)), &H80000001, VarPtr(r), 0, 0)
+      If (r.dwECX And &H20&) <> 0 Then f = (f Or ASMF_LZCNT)      'ECX bit 5
+    End If
+  End If
+  GetCPUScriptFeatures = f
+End Function
+
 Public Function IsYMMEnabled() As Boolean
   Dim cpuCode() As Byte
   Dim CPUResult As CPUID_Result

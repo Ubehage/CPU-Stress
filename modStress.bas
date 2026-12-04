@@ -16,9 +16,18 @@ Private Const STRESS_CALL_MS As Double = 150    'Target duration of one StressLo
 Private Const CALIBRATE_MIN_MS As Double = 20   'Shortest timing run that is trusted for calibration.
 Private Const DEFAULT_ITERATIONS As Long = 1000000
 
+'User script the main window assigned to this worker (modSharedMemory, script area). ScriptAddr = 0: run
+'the built-in kernel.
+Dim ScriptCode() As Byte
+Dim ScriptAddr As Long
+Dim ScriptIterations As Long
+Dim ScriptEntry As Long    'Library entry and change number that were looked at last.
+Dim ScriptChange As Long
+
 Public Sub StressLoop()
   Static asmCode() As Byte, asmTable() As Byte
   Static hasASM As Boolean, asmAddr As Long, tableAddr As Long, nIterations As Long
+  Dim wantEntry As Long, wantChange As Long
   If hasASM = False Then
     asmCode = SplitAssemblyBytes(GetStressAssembly(GetCPUCapabilities()))
     AllowAssemblyExecution asmCode()
@@ -26,8 +35,38 @@ Public Sub StressLoop()
     tableAddr = PrepareStressTable(asmTable)
     nIterations = CalibrateStressIterations(asmAddr, tableAddr, STRESS_CALL_MS)
     hasASM = True
+    WriteSharedScriptReport SharedMemOffset, 0, 0
   End If
-  Call CallWindowProc(asmAddr, 0, 0, nIterations, tableAddr)
+  ReadSharedScriptState SharedMemOffset, wantEntry, wantChange
+  If (wantEntry <> ScriptEntry) Or (wantChange <> ScriptChange) Then LoadSharedScript wantEntry
+  If ScriptAddr <> 0 Then
+    Call CallWindowProc(ScriptAddr, 0, 0, ScriptIterations, 0)
+  Else
+    Call CallWindowProc(asmAddr, 0, 0, nIterations, tableAddr)
+  End If
+End Sub
+
+'Takes over library entry Entry, or goes back to the built-in kernel when Entry is 0, the entry is
+'empty or this CPU cannot run it. Reports the outcome in the slot's fields of the script area.
+Private Sub LoadSharedScript(ByVal Entry As Long)
+  Dim change As Long, code() As Byte, size As Long, feat As Long, ms As Long
+  If ReadSharedScript(Entry, change, code, size, feat, ms) = False Then Exit Sub  'Being written: look again next time.
+  ScriptEntry = Entry
+  ScriptChange = change
+  ScriptAddr = 0
+  If size > 0 Then
+    If ((feat And (Not GetCPUScriptFeatures())) = 0) And (ms >= ASM_MIN_MS) And (ms <= ASM_MAX_MS) Then
+      ScriptCode = code
+      AllowAssemblyExecution ScriptCode()
+      ScriptIterations = CalibrateStressIterations(VarPtr(ScriptCode(0)), 0, CDbl(ms))
+      ScriptAddr = VarPtr(ScriptCode(0))
+    End If
+  End If
+  If ScriptAddr <> 0 Then
+    WriteSharedScriptReport SharedMemOffset, Entry, change
+  Else
+    WriteSharedScriptReport SharedMemOffset, 0, 0
+  End If
 End Sub
 
 Public Function GetStressAssembly(Tier As CPU_Capabilities) As String

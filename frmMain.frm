@@ -24,7 +24,39 @@ Begin VB.Form frmMain
       _ExtentX        =   16775
       _ExtentY        =   556
    End
-   Begin CPU_Stress.Button cmdStartAll 
+   Begin CPU_Stress.Button cmdScript
+      Height          =   390
+      Left            =   8070
+      TabIndex        =   10
+      Top             =   2580
+      Width           =   1185
+      _ExtentX        =   2090
+      _ExtentY        =   688
+      Caption         =   "Script..."
+      FontName        =   "Consolas"
+      FontSize        =   9
+      FontBold        =   -1  'True
+   End
+   Begin VB.Label lblRuns
+      BackStyle       =   0  'Transparent
+      Caption         =   "Runs: built-in"
+      BeginProperty Font
+         Name            =   "Consolas"
+         Size            =   9
+         Charset         =   0
+         Weight          =   700
+         Underline       =   0   'False
+         Italic          =   0   'False
+         Strikethrough   =   0   'False
+      EndProperty
+      ForeColor       =   &H00E0E0E0&
+      Height          =   210
+      Left            =   4680
+      TabIndex        =   11
+      Top             =   2670
+      Width           =   3300
+   End
+   Begin CPU_Stress.Button cmdStartAll
       Height          =   795
       Left            =   4935
       TabIndex        =   7
@@ -165,6 +197,23 @@ Option Explicit
 Private Const STATUS_TEXT As String = "%p% active processes."
 Private Const MAX_UPDATE_INTERVAL As Long = 60000
 
+'The right-click menu of the CPU view (Windows' own popup menu, no component).
+Private Const MF_STRING As Long = &H0&
+Private Const MF_CHECKED As Long = &H8&
+Private Const MF_SEPARATOR As Long = &H800&
+Private Const TPM_RIGHTBUTTON As Long = &H2&
+Private Const TPM_NONOTIFY As Long = &H80&
+Private Const TPM_RETURNCMD As Long = &H100&
+Private Const MENU_BUILTIN As Long = 1
+Private Const MENU_OPEN As Long = 2
+Private Const MENU_SCRIPT_FIRST As Long = 100   'Menu id of library entry n is MENU_SCRIPT_FIRST + n.
+
+Private Declare Function CreatePopupMenu Lib "user32" () As Long
+Private Declare Function AppendMenu Lib "user32" Alias "AppendMenuA" (ByVal hMenu As Long, ByVal wFlags As Long, ByVal wIDNewItem As Long, ByVal lpNewItem As String) As Long
+Private Declare Function TrackPopupMenu Lib "user32" (ByVal hMenu As Long, ByVal wFlags As Long, ByVal X As Long, ByVal Y As Long, ByVal nReserved As Long, ByVal hWnd As Long, lprc As Any) As Long
+Private Declare Function DestroyMenu Lib "user32" (ByVal hMenu As Long) As Long
+Private Declare Function SetForegroundWindow Lib "user32" (ByVal hWnd As Long) As Long
+
 Dim o_OnTop As Boolean
 Dim o_LiveUpdate As Boolean
 Dim o_UpdateInterval As Long
@@ -173,8 +222,17 @@ Dim LastGoodTextVal As Long
 
 Dim IsHibernated As Boolean
 
+Dim RunsWhat As String  'Name of the user script the processors run, "" = the built-in stress code.
+Dim StatusBase As String  'The status bar text without the script's name.
+
 Dim WithEvents StatusTimer As CPUTimer
 Attribute StatusTimer.VB_VarHelpID = -1
+
+'The right-click menu is shown from a timer, a moment after the click: the CPU view reports the click
+'from inside the mouse module's window procedure, and a menu's own message loop does not belong there.
+Dim WithEvents MenuTimer As CPUTimer
+Attribute MenuTimer.VB_VarHelpID = -1
+Dim MenuSlot As Long
 
 Friend Sub SetForm()
   SetInitialValues
@@ -194,6 +252,96 @@ Friend Sub HibernationTrigger(IsHibernating As Boolean)
     ResumeAllStressers
   End If
   IsHibernated = IsHibernating
+End Sub
+
+'Shows what the processors run after a script assignment changed (called by the script editor and the
+'right-click menu): the "S" tags in the CPU view, the text next to the Script button and the status bar.
+Friend Sub RefreshScriptState()
+  Dim i As Long
+  For i = 1 To TotalCores
+    CPUView1.CPUHasScript(i) = (GetSharedScriptAssignment(i) <> 0)
+  Next
+  RunsWhat = ScriptSummary()
+  ShowRunsText
+End Sub
+
+'The right-click menu of a processor's bar: which stress code this processor runs.
+Private Sub ShowScriptMenu(ByVal Slot As Long)
+  Dim hMenu As Long, i As Long, n As Long, current As Long, flags As Long, p As POINTAPI, cmd As Long
+  Dim fileName As String, errText As String, errLine As Long
+  If (Slot < 1) Or (Slot > TotalCores) Then Exit Sub
+  current = GetSharedScriptAssignment(Slot)
+  hMenu = CreatePopupMenu()
+  If hMenu = 0 Then Exit Sub
+  If current = 0 Then flags = MF_CHECKED Else flags = 0
+  Call AppendMenu(hMenu, (MF_STRING Or flags), MENU_BUILTIN, "Built-in")
+  For i = 1 To SHAREDSCRIPT_ENTRIES
+    If ScriptIsLoaded(i) = True Then
+      If n = 0 Then Call AppendMenu(hMenu, MF_SEPARATOR, 0, vbNullString)
+      n = (n + 1)
+      If current = i Then flags = MF_CHECKED Else flags = 0
+      Call AppendMenu(hMenu, (MF_STRING Or flags), (MENU_SCRIPT_FIRST + i), Replace$(ScriptTitleOf(i), "&", "&&"))
+    End If
+  Next
+  Call AppendMenu(hMenu, MF_SEPARATOR, 0, vbNullString)
+  Call AppendMenu(hMenu, MF_STRING, MENU_OPEN, "Open script...")
+  Call GetCursorPos(p)
+  Call SetForegroundWindow(Me.hWnd)   'Without this the menu does not close on a click elsewhere.
+  cmd = TrackPopupMenu(hMenu, (TPM_RETURNCMD Or TPM_RIGHTBUTTON Or TPM_NONOTIFY), p.X, p.Y, 0, Me.hWnd, ByVal 0&)
+  Call DestroyMenu(hMenu)
+  Select Case cmd
+    Case MENU_BUILTIN
+      ScriptAssign Slot, 0
+    Case MENU_OPEN
+      fileName = ScriptAskFileName(Me.hWnd, False, "")
+      If fileName = "" Then Exit Sub
+      i = ScriptLoadFile(fileName, errText, errLine)
+      If i = 0 Then
+        If errLine > 0 Then errText = "Line " & errLine & ": " & errText
+        MsgBox ScriptFileTitle(fileName) & vbCrLf & vbCrLf & errText, vbOKOnly Or vbExclamation, "Script - " & GetApplicationName
+        Exit Sub
+      End If
+      ScriptAssign Slot, i
+    Case Is > MENU_SCRIPT_FIRST
+      ScriptAssign Slot, (cmd - MENU_SCRIPT_FIRST)
+    Case Else
+      Exit Sub
+  End Select
+  RefreshScriptState
+End Sub
+
+'Text shortened to RoomTwips with "..." at the end. The label and the status bar both use Consolas 9,
+'where every character has the same width.
+Private Function FitText(Text As String, ByVal RoomTwips As Long) As String
+  Dim maxChars As Long, charWidth As Long
+  FitText = Text
+  Me.FontName = lblRuns.FontName
+  Me.FontSize = lblRuns.FontSize
+  Me.FontBold = lblRuns.FontBold
+  charWidth = Me.TextWidth("0")
+  If charWidth <= 0 Then Exit Function
+  maxChars = (RoomTwips \ charWidth)
+  If (maxChars >= 4) And (Len(Text) > maxChars) Then FitText = Left$(Text, (maxChars - 3)) & "..."
+End Function
+
+'Writes "Runs: ..." next to the Script button, shortened to the room there is. That room does not grow
+'with the window, so the status bar shows the script's name too (ShowStatusText).
+Private Sub ShowRunsText()
+  Dim s As String
+  If RunsWhat = "" Then s = "Runs: built-in" Else s = "Runs: " & RunsWhat
+  lblRuns.ToolTipText = s
+  s = FitText(s, lblRuns.Width)
+  If lblRuns.Caption <> s Then lblRuns.Caption = s
+  ShowStatusText
+End Sub
+
+'The status bar: the number of active processes and, while a script is in use, its name. The bar is as
+'wide as the window, so more of a long name shows when the window is made wider.
+Private Sub ShowStatusText()
+  Dim s As String
+  s = StatusBase
+  If (RunsWhat <> "") And (s <> "") Then s = s & " Script: " & RunsWhat
+  Status1.Text = FitText(s, (Status1.Width - (Screen.TwipsPerPixelX * 10)))
 End Sub
 
 Private Sub MoveObjects()
@@ -218,6 +366,21 @@ Private Sub MoveObjects()
   cmdStopAll.Top = ((cmdStartAll.Top + cmdStartAll.Height) + v)
   cmdStartAll.Left = (frmOptions.Left + ((frmOptions.Width - cmdStartAll.Width) \ 2))
   cmdStopAll.Left = cmdStartAll.Left
+  'The script row sits in the gap between the options and "Engage All Cores". Only when the gap is
+  'too small for it, the two big buttons move down.
+  Dim rowTop As Long
+  rowTop = t
+  If v > cmdScript.Height Then rowTop = (t + ((v - cmdScript.Height) \ 2))
+  cmdScript.Move ((frmOptions.Left + frmOptions.Width) - cmdScript.Width), rowTop
+  lblRuns.Move (frmOptions.Left + (Screen.TwipsPerPixelX * 6)), (rowTop + ((cmdScript.Height - lblRuns.Height) \ 2)), _
+               ((cmdScript.Left - (Screen.TwipsPerPixelX * 6)) - (frmOptions.Left + (Screen.TwipsPerPixelX * 6)))
+  If cmdStartAll.Top < ((rowTop + cmdScript.Height) + (Screen.TwipsPerPixelY * 4)) Then
+    cmdStartAll.Top = ((rowTop + cmdScript.Height) + (Screen.TwipsPerPixelY * 4))
+    If cmdStopAll.Top < ((cmdStartAll.Top + cmdStartAll.Height) + (Screen.TwipsPerPixelY * 4)) Then
+      cmdStopAll.Top = ((cmdStartAll.Top + cmdStartAll.Height) + (Screen.TwipsPerPixelY * 4))
+    End If
+  End If
+  ShowRunsText
   On Error GoTo 0 'Don't forget to reset the error handler.
   Exit Sub
 MoveError:
@@ -330,7 +493,8 @@ Private Sub CheckActiveProcesses()
       End Select
     End With
   Next
-  Status1.Text = Replace$(STATUS_TEXT, "%p%", CStr(p))
+  StatusBase = Replace$(STATUS_TEXT, "%p%", CStr(p))
+  ShowStatusText
   cmdStopAll.Enabled = Not (p = 0)
   cmdStartAll.Enabled = (p < TotalCores)
 End Sub
@@ -397,8 +561,14 @@ Private Sub chkLiveUpdate_Click()
   CheckIntervalText
 End Sub
 
+'The script editor must be on top whenever this window is, or this window would cover it.
+Friend Function IsOnTop() As Boolean
+  IsOnTop = (chkOnTop.Value = vbChecked)
+End Function
+
 Private Sub chkOnTop_Click()
   WindowOnTop Me.hWnd, (chkOnTop.Value = vbChecked)
+  If ScriptEditorLoaded = True Then WindowOnTop frmScript.hWnd, (chkOnTop.Value = vbChecked)
 End Sub
 
 Private Sub cmdInterval_Click()
@@ -406,6 +576,10 @@ Private Sub cmdInterval_Click()
   v = GetIntervalTextValue()
   If v > 0 Then CPUView1.UpdateInterval = v
   CheckIntervalText
+End Sub
+
+Private Sub cmdScript_Click()
+  frmScript.ShowEditor
 End Sub
 
 Private Sub cmdStartAll_Click()
@@ -444,7 +618,31 @@ Private Sub Form_Resize()
   MoveObjects
 End Sub
 
+Private Sub CPUView1_RightClick(Index As Long)
+  MenuSlot = Index
+  If MenuTimer Is Nothing Then Set MenuTimer = New CPUTimer
+  MenuTimer.Interval = 10
+  MenuTimer.Enabled = True
+End Sub
+
+Private Sub MenuTimer_Timer()
+  MenuTimer.Enabled = False
+  ShowScriptMenu MenuSlot
+End Sub
+
+Private Sub Form_QueryUnload(Cancel As Integer, UnloadMode As Integer)
+  'The script editor may hold unsaved changes. Only the user's own closing can be called off.
+  If (ScriptEditorLoaded = True) And (UnloadMode = vbFormControlMenu) Then
+    If frmScript.ConfirmDiscard() = False Then Cancel = True
+  End If
+End Sub
+
 Private Sub Form_Unload(Cancel As Integer)
+  If ScriptEditorLoaded = True Then Unload frmScript
+  If Not MenuTimer Is Nothing Then
+    MenuTimer.Enabled = False
+    Set MenuTimer = Nothing
+  End If
   KillStatusTimer
   CloseAllStressers
   ClearSharedMemoryIndex SharedMemOffset

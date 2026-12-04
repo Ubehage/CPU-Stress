@@ -21,6 +21,39 @@ Private Const SHAREDMEM_INSTANCES As Long = 512
 Private Const SHAREDMEM_DATASIZE As Long = 16
 Private Const SHAREDMEM_SIZE As Long = SHAREDMEM_INSTANCES * SHAREDMEM_DATASIZE
 
+'The script area follows the slots in the same mapping. It carries the kernels of user scripts from the
+'main window to the workers (a kernel is built by modAsm.AsmBuildKernel). Offsets from the area's start:
+'  +0      Assignments, one Long per slot, written by the main window: the library entry the worker of
+'          that slot runs (1 to SHAREDSCRIPT_ENTRIES), or 0 = the built-in kernel.
+'  +4096   Reports, two Longs per slot, written by the worker of that slot: the library entry and the
+'          change number of the script it runs, or 0, 0 while it runs the built-in kernel.
+'  +8192   The library: SHAREDSCRIPT_ENTRIES entries of SHAREDSCRIPT_ENTRY_SIZE bytes, each:
+'            +0   change number: 0 = empty, SHAREDSCRIPT_BUSY = the main window is writing it, anything
+'                 else = the script published last. The main window writes it last.
+'            +4   size of the kernel in bytes (1 to SHAREDSCRIPT_MAX_CODE)
+'            +8   CPU features the kernel needs (ASMF_* bits of modAsm)
+'            +12  duration of one kernel call in milliseconds
+'            +16  the kernel
+Global Const SHAREDSCRIPT_ENTRIES As Long = 16
+Global Const SHAREDSCRIPT_MAX_CODE As Long = 4080
+Global Const SHAREDSCRIPT_BUSY As Long = -1
+Private Const SHAREDSCRIPT_ENTRY_SIZE As Long = 4096
+Private Const SHAREDSCRIPT_OFFSET As Long = SHAREDMEM_SIZE
+Private Const SHAREDSCRIPT_REPORTS As Long = 4096
+Private Const SHAREDSCRIPT_LIBRARY As Long = 8192
+Private Const SHAREDSCRIPT_SIZE As Long = SHAREDSCRIPT_LIBRARY + (SHAREDSCRIPT_ENTRIES * SHAREDSCRIPT_ENTRY_SIZE)
+Private Const SHAREDMEM_TOTAL_SIZE As Long = SHAREDMEM_SIZE + SHAREDSCRIPT_SIZE
+
+Private Type MEMORY_BASIC_INFORMATION
+  BaseAddress As Long
+  AllocationBase As Long
+  AllocationProtect As Long
+  RegionSize As Long
+  State As Long
+  Protect As Long
+  lType As Long
+End Type
+
 Public Type SHAREDMEM_DATA
   mProcessID As Long
   mAssignedCore As Long
@@ -37,6 +70,7 @@ Private Declare Function OpenFileMapping Lib "kernel32" Alias "OpenFileMappingA"
 Private Declare Function MapViewOfFile Lib "kernel32" (ByVal hFileMappingObject As Long, ByVal dwDesiredAccess As Long, ByVal dwFileOffsetHigh As Long, ByVal dwFileOffsetLow As Long, ByVal dwNumberOfBytesToMap As Long) As Long
 Private Declare Function UnmapViewOfFile Lib "kernel32" (ByVal lpBaseAddress As Long) As Long
 Private Declare Function InterlockedCompareExchange Lib "kernel32" (ByVal Destination As Long, ByVal Exchange As Long, ByVal Comperand As Long) As Long
+Private Declare Function VirtualQuery Lib "kernel32" (ByVal lpAddress As Long, lpBuffer As MEMORY_BASIC_INFORMATION, ByVal dwLength As Long) As Long
 
 'Byte offsets of the fields in SHAREDMEM_DATA. Aligned 4-byte reads and writes are atomic on x86,
 'so single fields can be written without disturbing the fields another process owns.
@@ -49,6 +83,7 @@ Global Const SHAREDFIELD_STATUS As Long = 12
     
 Dim SharedMemHandle As Long
 Dim SharedMemBase As Long
+Dim SharedScriptBase As Long  'Address of the script area; 0 = not available.
 
 Global SharedMemOffset As Long
 Global SharedMemory As SHAREDMEMORY_LAYOUT
@@ -56,14 +91,20 @@ Global SharedMemory As SHAREDMEMORY_LAYOUT
 Global ActiveClients As Long
 
 Public Function OpenSharedMemory() As Boolean
-  Dim e As Boolean
-  SharedMemHandle = CreateFileMapping(INVALID_HANDLE_VALUE, 0, PAGE_READWRITE, 0, SHAREDMEM_SIZE, SHAREDMEM_NAME)
+  Dim e As Boolean, mbi As MEMORY_BASIC_INFORMATION
+  SharedMemHandle = CreateFileMapping(INVALID_HANDLE_VALUE, 0, PAGE_READWRITE, 0, SHAREDMEM_TOTAL_SIZE, SHAREDMEM_NAME)
   If SharedMemHandle = 0 Then Exit Function
   If Err.LastDllError() = ERROR_ALREADY_EXISTS Then e = True
   SharedMemBase = MapViewOfFile(SharedMemHandle, FILE_MAP_ALL_ACCESS, 0, 0, 0)
   If SharedMemBase = 0 Then
     Call CloseSharedMemory
     Exit Function
+  End If
+  'A mapping that already existed keeps its size. If something created it with only the slots (an older
+  'version or tool), there is no script area and the workers stay on the built-in kernel.
+  SharedScriptBase = 0
+  If VirtualQuery(SharedMemBase, mbi, LenB(mbi)) <> 0 Then
+    If mbi.RegionSize >= SHAREDMEM_TOTAL_SIZE Then SharedScriptBase = (SharedMemBase + SHAREDSCRIPT_OFFSET)
   End If
   If e = False Then
     ClearSharedMemory
@@ -78,6 +119,7 @@ Public Function CloseSharedMemory() As Boolean
   If SharedMemBase <> 0 Then
     Call UnmapViewOfFile(SharedMemBase)
     SharedMemBase = 0
+    SharedScriptBase = 0
     r = True
   End If
   If SharedMemHandle <> 0 Then
@@ -173,4 +215,151 @@ End Sub
 Private Sub ClearSharedMemory()
   ZeroMemory SharedMemory, LenB(SharedMemory)
   Call WriteToSharedMemory(True)
+End Sub
+
+'--- Script area ---
+
+Private Function ReadScriptLong(ByVal Offset As Long) As Long
+  Dim v As Long
+  CopyMemory v, ByVal (SharedScriptBase + Offset), 4
+  ReadScriptLong = v
+End Function
+
+Private Sub WriteScriptLong(ByVal Offset As Long, ByVal Value As Long)
+  CopyMemoryByVal (SharedScriptBase + Offset), Value, 4
+End Sub
+
+'Offset of a library entry in the script area, or -1 when Entry is not 1..SHAREDSCRIPT_ENTRIES.
+Private Function ScriptEntryOffset(ByVal Entry As Long) As Long
+  If (Entry < 1) Or (Entry > SHAREDSCRIPT_ENTRIES) Then
+    ScriptEntryOffset = -1
+  Else
+    ScriptEntryOffset = (SHAREDSCRIPT_LIBRARY + ((Entry - 1) * SHAREDSCRIPT_ENTRY_SIZE))
+  End If
+End Function
+
+'True when the mapping has a script area (it has not when something created it in the old size).
+Public Function HasSharedScriptArea() As Boolean
+  HasSharedScriptArea = (SharedScriptBase <> 0)
+End Function
+
+'Main window: publishes the kernel of a user script as library entry Entry. Workers assigned to that
+'entry take it over before their next stress call. Returns the entry's new change number, 0 = failed.
+Public Function WriteSharedScript(ByVal Entry As Long, Code() As Byte, ByVal Size As Long, ByVal Features As Long, ByVal TargetMs As Long) As Long
+  Dim n As Long, e As Long
+  If SharedScriptBase = 0 Then Exit Function
+  e = ScriptEntryOffset(Entry)
+  If e < 0 Then Exit Function
+  If (Size < 1) Or (Size > SHAREDSCRIPT_MAX_CODE) Then Exit Function
+  If (UBound(Code) + 1) < Size Then Exit Function
+  n = ReadScriptLong(e)
+  If n = &H7FFFFFFF Then n = 0
+  n = (n + 1)
+  If (n = 0) Or (n = SHAREDSCRIPT_BUSY) Then n = 1
+  WriteScriptLong e, SHAREDSCRIPT_BUSY
+  WriteScriptLong (e + 4), Size
+  WriteScriptLong (e + 8), Features
+  WriteScriptLong (e + 12), TargetMs
+  CopyMemoryByVal (SharedScriptBase + e + 16), Code(0), Size
+  WriteScriptLong e, n
+  WriteSharedScript = n
+End Function
+
+'Main window: empties a library entry. Workers assigned to it go back to the built-in kernel.
+Public Sub ClearSharedScript(ByVal Entry As Long)
+  Dim e As Long
+  If SharedScriptBase = 0 Then Exit Sub
+  e = ScriptEntryOffset(Entry)
+  If e < 0 Then Exit Sub
+  WriteScriptLong e, 0
+End Sub
+
+'Main window: no slot has a script assigned and the library is empty.
+Public Sub ClearAllSharedScripts()
+  Dim i As Long
+  If SharedScriptBase = 0 Then Exit Sub
+  For i = 0 To (SHAREDMEM_INSTANCES - 1)
+    WriteScriptLong (i * 4), 0
+  Next
+  For i = 1 To SHAREDSCRIPT_ENTRIES
+    WriteScriptLong ScriptEntryOffset(i), 0
+  Next
+End Sub
+
+'Main window: the worker of a slot runs library entry Entry (0 = the built-in kernel).
+Public Sub SetSharedScriptAssignment(ByVal Slot As Long, ByVal Entry As Long)
+  If SharedScriptBase = 0 Then Exit Sub
+  If (Slot < 0) Or (Slot >= SHAREDMEM_INSTANCES) Then Exit Sub
+  If (Entry < 0) Or (Entry > SHAREDSCRIPT_ENTRIES) Then Exit Sub
+  WriteScriptLong (Slot * 4), Entry
+End Sub
+
+Public Function GetSharedScriptAssignment(ByVal Slot As Long) As Long
+  If SharedScriptBase = 0 Then Exit Function
+  If (Slot < 0) Or (Slot >= SHAREDMEM_INSTANCES) Then Exit Function
+  GetSharedScriptAssignment = ReadScriptLong((Slot * 4))
+End Function
+
+'Worker: what its slot should run right now: the assigned library entry (0 = built-in; an invalid
+'number counts as 0) and that entry's change number (0 = empty, SHAREDSCRIPT_BUSY = being written).
+Public Sub ReadSharedScriptState(ByVal Slot As Long, Entry As Long, Change As Long)
+  Dim e As Long
+  Entry = 0
+  Change = 0
+  If SharedScriptBase = 0 Then Exit Sub
+  If (Slot < 0) Or (Slot >= SHAREDMEM_INSTANCES) Then Exit Sub
+  Entry = ReadScriptLong((Slot * 4))
+  e = ScriptEntryOffset(Entry)
+  If e < 0 Then
+    Entry = 0
+    Exit Sub
+  End If
+  Change = ReadScriptLong(e)
+End Sub
+
+'Worker: copies a library entry. False = the main window is writing it right now (try again later).
+'Size = 0 on return means: no usable script there, run the built-in kernel.
+Public Function ReadSharedScript(ByVal Entry As Long, Change As Long, Code() As Byte, Size As Long, Features As Long, TargetMs As Long) As Boolean
+  Dim c As Long, n As Long, e As Long
+  Size = 0
+  Change = 0
+  e = ScriptEntryOffset(Entry)
+  If (SharedScriptBase = 0) Or (e < 0) Then
+    ReadSharedScript = True
+    Exit Function
+  End If
+  c = ReadScriptLong(e)
+  If c = SHAREDSCRIPT_BUSY Then Exit Function
+  If c <> 0 Then
+    n = ReadScriptLong((e + 4))
+    If (n >= 1) And (n <= SHAREDSCRIPT_MAX_CODE) Then
+      ReDim Code(0 To (n - 1)) As Byte
+      CopyMemory Code(0), ByVal (SharedScriptBase + e + 16), n
+      Features = ReadScriptLong((e + 8))
+      TargetMs = ReadScriptLong((e + 12))
+      If ReadScriptLong(e) <> c Then Exit Function  'Changed while it was copied.
+      Size = n
+    End If
+  End If
+  Change = c
+  ReadSharedScript = True
+End Function
+
+'Worker: reports which script the worker of a slot runs (library entry and change number; 0, 0 = the
+'built-in kernel).
+Public Sub WriteSharedScriptReport(ByVal Slot As Long, ByVal Entry As Long, ByVal Change As Long)
+  If SharedScriptBase = 0 Then Exit Sub
+  If (Slot < 0) Or (Slot >= SHAREDMEM_INSTANCES) Then Exit Sub
+  WriteScriptLong (SHAREDSCRIPT_REPORTS + (Slot * 8)), Entry
+  WriteScriptLong (SHAREDSCRIPT_REPORTS + (Slot * 8) + 4), Change
+End Sub
+
+'Main window: what the worker of a slot reported.
+Public Sub ReadSharedScriptReport(ByVal Slot As Long, Entry As Long, Change As Long)
+  Entry = 0
+  Change = 0
+  If SharedScriptBase = 0 Then Exit Sub
+  If (Slot < 0) Or (Slot >= SHAREDMEM_INSTANCES) Then Exit Sub
+  Entry = ReadScriptLong((SHAREDSCRIPT_REPORTS + (Slot * 8)))
+  Change = ReadScriptLong((SHAREDSCRIPT_REPORTS + (Slot * 8) + 4))
 End Sub
