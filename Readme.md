@@ -1,4 +1,4 @@
-# CPU-Stress Tool (1.5.1)
+# CPU-Stress Tool (1.5.2)
 
 A small and portable CPU stress tool with full user-control over each logical processor.
 
@@ -66,6 +66,12 @@ loop:                        ; runs again and again
     - Systems with active thermal monitoring
 
 ## Recent changes:  
+(1.5.2):  
+- In the load graphs the newest reading has a fixed width of three columns; in wide bars it was much
+  wider before.
+- The text of a disabled "Engage All Cores" or "Stop all stressers" button is now light red or light
+  green instead of teal.
+  
 (1.5.1):  
 - The right-click menu of the processors now has the program's own dark look.
   

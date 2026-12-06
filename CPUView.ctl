@@ -48,7 +48,7 @@ Private Const CORE_PIXEL_PAD As Long = 3      'Space between a core tile's edge 
 Private Const BAR_PIXEL_GAP As Long = 2       'Space between the bars of one core.
 
 Private Const HISTORY_STORE As Long = 1024    'Load samples kept per logical processor (one per pixel column).
-Private Const NEWEST_MIN_PX As Long = 3       'Minimum width of the newest sample's column.
+Private Const NEWEST_PX As Long = 3           'Width of the newest sample's column: 3 times a sample's (owner, 2026-12-06).
 Private Const GRAPH_MIN_PX As Long = 12       'Narrower bars show only the newest sample.
 
 Private Const PDH_FMT_DOUBLE As Long = &H200
@@ -521,7 +521,7 @@ Private Sub DrawCPURect(RectIndex As Long, Optional FullRedraw As Boolean = Fals
 End Sub
 
 'Area graph of the load history inside the bar's frame: oldest sample left, newest right, one pixel
-'column per sample. The newest sample gets its own column(s) at the right in a brighter shade, one pixel apart.
+'column per sample. The newest sample gets its own 3-pixel column at the right in a brighter shade, one pixel apart.
 Private Sub DrawCPUGraph(CPUIndex As Long)
   Dim r As RECT, gL As Long, gB As Long, gW As Long, gH As Long, nW As Long, hW As Long
   Dim n As Long, Age As Long, lvl As Single, colH As Long, colC As Long
@@ -542,8 +542,7 @@ Private Sub DrawCPUGraph(CPUIndex As Long)
     NewShade = bsHover
   End If
   If gW >= GRAPH_MIN_PX Then
-    nW = (gW \ 10)
-    If nW < NEWEST_MIN_PX Then nW = NEWEST_MIN_PX
+    nW = NEWEST_PX
     hW = (gW - (nW + 1))
   Else
     nW = gW
