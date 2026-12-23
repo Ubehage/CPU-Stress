@@ -196,6 +196,7 @@ Option Explicit
 
 Private Const STATUS_TEXT As String = "%p% active processes."
 Private Const MAX_UPDATE_INTERVAL As Long = 60000
+Private Const PINFAIL_SHOW_MS As Long = 2000  'How long a processor that could not be used stays marked (magenta edge, status bar).
 
 'Item numbers of the right-click menu of the CPU view (frmMenu).
 Private Const MENU_BUILTIN As Long = 1
@@ -213,6 +214,10 @@ Dim IsHibernated As Boolean
 
 Dim RunsWhat As String  'Name of the user script the processors run, "" = the built-in stress code.
 Dim StatusBase As String  'The status bar text without the script's name.
+Dim PinFailList As String  'Processors whose worker could not be pinned to them ("2, 8"), shown in the status bar.
+Dim PinFailCount As Long
+Dim WithEvents PinFailTimer As CPUTimer  'Clears the marks PINFAIL_SHOW_MS after the last processor that could not be used.
+Attribute PinFailTimer.VB_VarHelpID = -1
 
 Dim WithEvents StatusTimer As CPUTimer
 Attribute StatusTimer.VB_VarHelpID = -1
@@ -334,8 +339,14 @@ End Sub
 'wide as the window, so more of a long name shows when the window is made wider.
 Private Sub ShowStatusText()
   Dim s As String
-  s = StatusBase
-  If (RunsWhat <> "") And (s <> "") Then s = s & " Script: " & RunsWhat
+  If PinFailCount = 1 Then
+    s = "Processor " & PinFailList & " could not be used: its worker could not be pinned to it."
+  ElseIf PinFailCount > 1 Then
+    s = "Processors " & PinFailList & " could not be used: their workers could not be pinned to them."
+  Else
+    s = StatusBase
+    If (RunsWhat <> "") And (s <> "") Then s = s & " Script: " & RunsWhat
+  End If
   Status1.Text = FitText(s, (Status1.Width - (Screen.TwipsPerPixelX * 10)))
 End Sub
 
@@ -465,6 +476,7 @@ Private Sub CheckActiveProcesses()
           CPUView1.CPUIsHibernating(i) = False
         Case Else
           If IsProcessAlive(.mProcessID) = False Then
+            If .mStatus = MEMSTATUS_PINFAILED Then ShowPinFailed i
             ClearSharedMemoryIndex i
             CPUView1.CPUIsBusy(i) = False
             CPUView1.CPUIsHibernating(i) = False
@@ -492,6 +504,30 @@ Private Sub CheckActiveProcesses()
   ShowStatusText
   cmdStopAll.Enabled = Not (p = 0)
   cmdStartAll.Enabled = (p < TotalCores)
+End Sub
+
+'A worker ended because it could not be pinned to its processor (frmStress): the processor gets a magenta edge
+'and the status bar says which one, until PINFAIL_SHOW_MS after the last such processor.
+Private Sub ShowPinFailed(Slot As Long)
+  If CPUView1.CPUIsPinFailed(Slot) = False Then
+    If PinFailCount = 0 Then PinFailList = CStr(Slot) Else PinFailList = PinFailList & ", " & CStr(Slot)
+    PinFailCount = (PinFailCount + 1)
+    CPUView1.CPUIsPinFailed(Slot) = True
+  End If
+  If PinFailTimer Is Nothing Then Set PinFailTimer = New CPUTimer
+  PinFailTimer.Interval = PINFAIL_SHOW_MS
+  PinFailTimer.Enabled = True
+End Sub
+
+Private Sub PinFailTimer_Timer()
+  Dim i As Long
+  PinFailTimer.Enabled = False
+  For i = 1 To TotalCores
+    CPUView1.CPUIsPinFailed(i) = False
+  Next
+  PinFailList = ""
+  PinFailCount = 0
+  ShowStatusText
 End Sub
 
 Private Sub StartAllStressers()
@@ -641,6 +677,10 @@ Private Sub Form_Unload(Cancel As Integer)
     Set MenuTimer = Nothing
   End If
   KillStatusTimer
+  If Not PinFailTimer Is Nothing Then
+    PinFailTimer.Enabled = False
+    Set PinFailTimer = Nothing
+  End If
   CloseAllStressers
   ClearSharedMemoryIndex SharedMemOffset
   SaveUISettings

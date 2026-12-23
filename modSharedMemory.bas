@@ -11,6 +11,7 @@ Global Const MEMSTATUS_IDLE As Long = &HA0
 Global Const MEMSTATUS_RUNNING As Long = &HA2
 Global Const MEMSTATUS_EXITING As Long = &HA4
 Global Const MEMSTATUS_HIBERNATING As Long = &HA7
+Global Const MEMSTATUS_PINFAILED As Long = &HA9  'Left in the slot by a worker that could not be pinned to its processor and ended.
 
 Private Const PAGE_READWRITE As Long = &H4&
 Private Const FILE_MAP_ALL_ACCESS As Long = &HF001F

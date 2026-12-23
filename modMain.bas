@@ -50,6 +50,7 @@ Global Const COLOR_RED_HOVER As Long = 6513642
 Global Const COLOR_RED_PRESSED As Long = 3223992
 Global Const COLOR_RED_DISABLED As Long = 6776730
 Global Const COLOR_SCRIPT_TAG As Long = &HD07F2F  'Blue tag on a processor that runs a user script.
+Global Const COLOR_PINFAIL As Long = 14696672  '#E040E0 magenta edge, 2 s, on a processor whose worker could not be pinned (owner, T10.4).
 Global Const COLOR_OUTLINE As Long = 3815994
 Global Const COLOR_OUTLINE_LIGHT As Long = 7368816
 
@@ -64,6 +65,8 @@ Private Enum Start_Code
   scStressWorker = &H2
 End Enum
 
+Private Declare Function LoadLibrary Lib "kernel32" Alias "LoadLibraryA" (ByVal lpLibFileName As String) As Long
+
 Dim DoRun As Boolean
 
 Global ChangedByCode As Boolean
@@ -75,7 +78,13 @@ Global MenuFormLoaded As Boolean      'frmMenu is loaded.
 
 Sub Main()
   IsRunningInIDE = IsInIDE()
-  Call InitCommonControls
+  'The common-controls standard of every PowerTool (VB6.md): the VB6 runtime frees the DLLs of Declare statements
+  'while the program ends, comctl32.dll included. If nothing else holds comctl32.dll, it unloads while windows
+  'still use its window procedures, and the program crashes on closing (0xC000041D, measured: WORKPLAN T10.2).
+  'This reference is never freed, so comctl32.dll stays loaded until the process ends. ICC_STANDARD_CLASSES is
+  'never registered: the VB6 controls don't need it, and it is what leaves comctl32.dll held by nothing else.
+  Call LoadLibrary("comctl32.dll")
+  Call InitCommonControls(ccAll_Classes And Not ccStandard_Classes)
   Select Case Start()
     Case Start_Code.scMainWindow
       LoadMainForm

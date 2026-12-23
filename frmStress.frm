@@ -30,9 +30,14 @@ Dim ExitStressLoop As Boolean
 
 Dim HibernateTimer As Boolean
 Dim doStartStress As Boolean
+Dim PinFailed As Boolean  'LockProcessToCPU failed: the worker ends and leaves MEMSTATUS_PINFAILED for the main window.
 
 Public Sub Start()
-  LockProcessToCPU (SharedMemOffset - 1)
+  'A worker that cannot be pinned to its processor ends instead of stressing another one.
+  If LockProcessToCPU(SharedMemOffset) = False Then
+    PinFailed = True
+    ExitNow = True
+  End If
   StartIdleTimer
 End Sub
 
@@ -105,7 +110,13 @@ End Sub
 
 Private Sub Form_Unload(Cancel As Integer)
   KillIdleTimer
-  ClearSharedMemoryIndex SharedMemOffset
+  'A worker that could not be pinned keeps its slot (process id and MEMSTATUS_PINFAILED), so the main window
+  'sees why it ended; the main window clears the slot when it finds the process gone.
+  If PinFailed = True Then
+    Call WriteSharedField(SharedMemOffset, SHAREDFIELD_STATUS, MEMSTATUS_PINFAILED)
+  Else
+    ClearSharedMemoryIndex SharedMemOffset
+  End If
   UnloadAll
 End Sub
 

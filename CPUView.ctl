@@ -84,6 +84,7 @@ Private Const LOGPIXELSY As Long = 90
 Private Const FW_NORMAL As Long = 400
 Private Const FW_BOLD As Long = 700
 Private Const MAX_BRUSHES As Long = 48
+Private Const PINFAIL_EDGE_PX As Long = 3  'Width of the edge on a processor that could not be used (CPUIsPinFailed).
 
 Private Declare Function GetDC Lib "user32" (ByVal hWnd As Long) As Long
 Private Declare Function ReleaseDC Lib "user32" (ByVal hWnd As Long, ByVal hDC As Long) As Long
@@ -131,6 +132,7 @@ Dim HistHead As Long        'Slot the next sample goes to (the same for all proc
 Dim HistCount As Long       'Valid samples, 0 to HISTORY_STORE.
 Dim CPUBusy() As Boolean
 Dim CPUHibernating() As Boolean
+Dim CPUPinFailed() As Boolean  'The processor's worker could not be pinned to it: a thick COLOR_PINFAIL edge until the main window clears it.
 Dim CPUScript() As Boolean    'The processor has a user script assigned: its bar gets the "S" tag.
 
 Dim ViewCols As Long
@@ -192,6 +194,10 @@ Public Property Get CPUIsHibernating(Index As Long) As Boolean
   If (Index < 1 Or Index > TotalCores) Then Exit Property
   CPUIsHibernating = CPUHibernating(Index)
 End Property
+Public Property Get CPUIsPinFailed(Index As Long) As Boolean
+  If (Index < 1 Or Index > TotalCores) Then Exit Property
+  CPUIsPinFailed = CPUPinFailed(Index)
+End Property
 'The control's window (the popup menu needs it: a click on the view only closes the menu).
 Public Property Get hWnd() As Long
   hWnd = UserControl.hWnd
@@ -228,6 +234,12 @@ Public Property Let CPUIsHibernating(Index As Long, New_Hibernating As Boolean)
   If (Index < 1 Or Index > TotalCores) Then Exit Property
   If CPUHibernating(Index) = New_Hibernating Then Exit Property
   CPUHibernating(Index) = New_Hibernating
+  DrawCPURect Index
+End Property
+Public Property Let CPUIsPinFailed(Index As Long, New_PinFailed As Boolean)
+  If (Index < 1 Or Index > TotalCores) Then Exit Property
+  If CPUPinFailed(Index) = New_PinFailed Then Exit Property
+  CPUPinFailed(Index) = New_PinFailed
   DrawCPURect Index
 End Property
 
@@ -516,8 +528,26 @@ Private Sub DrawCPURect(RectIndex As Long, Optional FullRedraw As Boolean = Fals
     If m_AutoUpdate = True Then DrawCPULoadText RectIndex
     If CPUScript(RectIndex) = True Then DrawScriptTag RectIndex
     FrameTw .Left, .Top, .Right, .Bottom, GetCPUBorderColor(RectIndex)
+    If CPUPinFailed(RectIndex) = True Then DrawPinFailEdge RectIndex
     PresentTw .Left, .Top, .Right, .Bottom
   End With
+End Sub
+
+'A processor that could not be used: an edge PINFAIL_EDGE_PX pixels wide in COLOR_PINFAIL, inside the bar, over
+'its normal edge. A bar too small for all of it gets as many pixels as fit.
+Private Sub DrawPinFailEdge(CPUIndex As Long)
+  Dim r As RECT, i As Long
+  With cpuRECTs(CPUIndex)
+    GetPxRect .Left, .Top, .Right, .Bottom, r
+  End With
+  For i = 1 To PINFAIL_EDGE_PX
+    If ((r.Right - r.Left) < 3) Or ((r.Bottom - r.Top) < 3) Then Exit For
+    Call FrameRect(m_MemDC, r, GetBrush(COLOR_PINFAIL))
+    r.Left = (r.Left + 1)
+    r.Top = (r.Top + 1)
+    r.Right = (r.Right - 1)
+    r.Bottom = (r.Bottom - 1)
+  Next
 End Sub
 
 'Area graph of the load history inside the bar's frame: oldest sample left, newest right, one pixel
@@ -722,7 +752,7 @@ Private Sub GetCPULoads()
     ReDim gCounters(TotalCores - 1) As Long
     Call PdhOpenQuery(vbNullString, 0, gQuery)
     For i = 0 To (TotalCores - 1)
-      Call PdhAddCounter(gQuery, "\Processor(" & CStr(i) & ")\% Processor Time", 0, gCounters(i))
+      Call PdhAddCounter(gQuery, GetCPUCounterPath(i + 1), 0, gCounters(i))
     Next
     gOpen = True
   End If
@@ -838,14 +868,12 @@ Private Sub LayoutPackage(Pkg As Long, X As Long, Y As Long, W As Long, H As Lon
       n = CPUInfo.KernelsPerCore(c)
       startX = (.Left + cpadX + (((nThreads - n) * (barW + bgap)) \ 2)) 'Center cores with fewer threads.
       t = 0
-      For b = 0 To 31
-        If (CPUInfo.CoreMask(c) And GetMaskBit(b)) <> 0 Then
-          If (b + 1) <= TotalCores Then
-            cpuRECTs(b + 1).Left = (startX + (t * (barW + bgap)))
-            cpuRECTs(b + 1).Top = (.Top + cpadY)
-            cpuRECTs(b + 1).Right = (cpuRECTs(b + 1).Left + barW)
-            cpuRECTs(b + 1).Bottom = (cpuRECTs(b + 1).Top + barH)
-          End If
+      For b = 1 To TotalCores 'The worker slots of this core's logical processors.
+        If CPUInfo.SlotCore(b) = c Then
+          cpuRECTs(b).Left = (startX + (t * (barW + bgap)))
+          cpuRECTs(b).Top = (.Top + cpadY)
+          cpuRECTs(b).Right = (cpuRECTs(b).Left + barW)
+          cpuRECTs(b).Bottom = (cpuRECTs(b).Top + barH)
           t = (t + 1)
         End If
       Next
@@ -916,6 +944,7 @@ Private Sub GetCPUInfo()
   ReDim History(0 To ((TotalCores * HISTORY_STORE) - 1)) As Single
   ReDim CPUBusy(1 To TotalCores) As Boolean
   ReDim CPUHibernating(1 To TotalCores) As Boolean
+  ReDim CPUPinFailed(1 To TotalCores) As Boolean
   ReDim CPUScript(1 To TotalCores) As Boolean
   MaxThreadsPerCore = 1
   For i = 1 To CPUInfo.PhysicalCores
