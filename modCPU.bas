@@ -28,6 +28,8 @@ Public Type CPU_Info
   SlotGroup() As Long       'Per worker slot: the processor group of its logical processor.
   SlotNumber() As Long      'Per worker slot: the number of its logical processor within the group.
   SlotCpuSet() As Long      'Per worker slot: the CPU set ID of its logical processor (0 = not known).
+  SlotNode() As Long        'Per worker slot, from CPU sets only: the NUMA node of its logical processor.
+  SlotNodeIndex() As Long   'Per worker slot, from CPU sets only: its zero-based index within that NUMA node.
   Groups As Long            'Processor groups in use; more than 1 = workers are pinned by group affinity.
 End Type
 
@@ -145,8 +147,8 @@ End Function
 Private Function GetCPUSetInfo(r As CPU_Info) As Boolean
   Dim bBuffer() As Byte, cbBuffer As Long, o As Long, nSize As Long, nType As Long, nAll As Long, nSlots As Long
   Dim aGroup() As Long, aNumber() As Long, aCore() As Long, aId() As Long, aNode() As Long, aFlags() As Long
-  Dim hasGroup(0 To 255) As Boolean, nGroups As Long, i As Long, s As Long, c As Long
-  Dim coreGroup() As Long, coreIndex() As Long, slotNode() As Long
+  Dim hasGroup(0 To 255) As Boolean, nGroups As Long, i As Long, s As Long, c As Long, j As Long
+  Dim coreGroup() As Long, coreIndex() As Long, slotNode() As Long, aNodeNumber() As Long
   If HasKernelExport("GetSystemCpuSetInformation") = False Then Exit Function
   Call GetSystemCpuSetInformation(ByVal 0&, 0, cbBuffer, GetCurrentProcess(), 0)
   If cbBuffer < 20 Then Exit Function
@@ -185,6 +187,7 @@ Private Function GetCPUSetInfo(r As CPU_Info) As Boolean
     If CanPinCPUSet(aNumber(i), aFlags(i), nGroups) = True Then nSlots = (nSlots + 1)
   Next
   If nSlots < 1 Then Exit Function
+  Call GetCPUSetNodeNumbers(nAll, aGroup, aNumber, aNode, aNodeNumber)
   r.Groups = nGroups
   r.PhysicalCores = 0
   ReDim r.SlotCore(1 To nSlots) As Long
@@ -192,6 +195,8 @@ Private Function GetCPUSetInfo(r As CPU_Info) As Boolean
   ReDim r.SlotNumber(1 To nSlots) As Long
   ReDim r.SlotCpuSet(1 To nSlots) As Long
   ReDim slotNode(1 To nSlots) As Long
+  ReDim r.SlotNode(1 To nSlots) As Long
+  ReDim r.SlotNodeIndex(1 To nSlots) As Long
   ReDim r.KernelsPerCore(1 To nSlots) As Long
   ReDim r.CorePackage(1 To nSlots) As Long
   ReDim coreGroup(1 To nSlots) As Long
@@ -203,6 +208,13 @@ Private Function GetCPUSetInfo(r As CPU_Info) As Boolean
       r.SlotNumber(s) = aNumber(i)
       r.SlotCpuSet(s) = aId(i)
       slotNode(s) = aNode(i)
+      r.SlotNode(s) = aNodeNumber(i)
+      'The index within the node counts every processor of the node before this one, by group and number.
+      For j = 1 To nAll
+        If aNodeNumber(j) = aNodeNumber(i) Then
+          If (aGroup(j) < aGroup(i) Or (aGroup(j) = aGroup(i) And aNumber(j) < aNumber(i))) Then r.SlotNodeIndex(s) = (r.SlotNodeIndex(s) + 1)
+        End If
+      Next
       For c = 1 To r.PhysicalCores
         If (coreGroup(c) = aGroup(i) And coreIndex(c) = aCore(i)) Then Exit For
       Next
@@ -227,6 +239,77 @@ Private Function CanPinCPUSet(Number As Long, Flags As Long, Groups As Long) As 
     CanPinCPUSet = ((Flags And &H6&) <> &H2&)
   End If
 End Function
+
+'The NUMA node number of every CPU set, for the "Processor Information" counters. A CPU set's NumaNodeIndex only
+'tells which processors of a group share a node (Microsoft's documentation; it read 4 for node 1, WORKPLAN T11.1),
+'so the numbers come from GetLogicalProcessorInformationEx (RelationNumaNode): the node whose mask holds every
+'processor of a NumaNodeIndex. Its masks are folded in a 32-bit process, so in a group of more than 32 processors
+'several nodes can hold them all; then the lowest node number not taken yet wins, going through the NumaNodeIndexes
+'in the order of their first CPU set. No node found: 0.
+Private Sub GetCPUSetNodeNumbers(nAll As Long, aGroup() As Long, aNumber() As Long, aNode() As Long, aNodeNumber() As Long)
+  Dim bBuffer() As Byte, cbBuffer As Long, o As Long, nSize As Long, nGroups As Integer, g As Long, gr As Integer
+  Dim nmNode() As Long, nmGroup() As Long, nmMask() As Long, nmUsed() As Boolean, nNM As Long
+  Dim i As Long, j As Long, k As Long, pick As Long, fits As Boolean
+  ReDim aNodeNumber(1 To nAll) As Long
+  If HasKernelExport("GetLogicalProcessorInformationEx") = False Then Exit Sub
+  Call GetLogicalProcessorInformationEx(1, ByVal 0&, cbBuffer)
+  If cbBuffer < 1 Then Exit Sub
+  ReDim bBuffer(cbBuffer - 1) As Byte
+  If GetLogicalProcessorInformationEx(1, bBuffer(0), cbBuffer) = 0 Then Exit Sub
+  ReDim nmNode(1 To cbBuffer) As Long
+  ReDim nmGroup(1 To cbBuffer) As Long
+  ReDim nmMask(1 To cbBuffer) As Long
+  ReDim nmUsed(1 To cbBuffer) As Boolean
+  'NUMA_NODE_RELATIONSHIP (32-bit): Size 4, NodeNumber 8, GroupCount 30 (0 = one, before Windows 11), GroupMask()
+  '32, 12 bytes each (Mask, Group).
+  Do While (o + 44) <= cbBuffer
+    CopyMemory nSize, bBuffer(o + 4), 4
+    If nSize < 44 Then Exit Do
+    CopyMemory nGroups, bBuffer(o + 30), 2
+    If nGroups < 1 Then nGroups = 1
+    For g = 0 To (nGroups - 1)
+      If (o + 32 + (g * 12) + 12) > cbBuffer Then Exit For
+      nNM = (nNM + 1)
+      CopyMemory nmNode(nNM), bBuffer(o + 8), 4
+      CopyMemory nmMask(nNM), bBuffer(o + 32 + (g * 12)), 4
+      CopyMemory gr, bBuffer(o + 36 + (g * 12)), 2
+      nmGroup(nNM) = gr
+    Next
+    o = (o + nSize)
+  Loop
+  'The first CPU set of each group and NumaNodeIndex picks the node; the others of it take the same.
+  For i = 1 To nAll
+    For j = 1 To (i - 1)
+      If (aGroup(j) = aGroup(i) And aNode(j) = aNode(i)) Then Exit For
+    Next
+    If j < i Then
+      aNodeNumber(i) = aNodeNumber(j)
+    Else
+      pick = 0
+      For k = 1 To nNM
+        If (nmUsed(k) = False And nmGroup(k) = aGroup(i)) Then
+          fits = True
+          For j = i To nAll
+            If (aGroup(j) = aGroup(i) And aNode(j) = aNode(i)) Then
+              If (nmMask(k) And GetMaskBit(aNumber(j) And 31)) = 0 Then fits = False
+            End If
+          Next
+          If fits = True Then
+            If pick = 0 Then
+              pick = k
+            ElseIf nmNode(k) < nmNode(pick) Then
+              pick = k
+            End If
+          End If
+        End If
+      Next
+      If pick <> 0 Then
+        nmUsed(pick) = True
+        aNodeNumber(i) = nmNode(pick)
+      End If
+    End If
+  Next
+End Sub
 
 'The package of every core, from GetLogicalProcessorInformationEx (RelationProcessorPackage). Its masks are
 'folded like the others, so in a group of more than 32 processors a processor can match two packages; then the
@@ -420,10 +503,12 @@ Public Function LockProcessToCPU(Slot As Long) As Boolean
 End Function
 
 'The performance counter of a worker slot's logical processor. A 32-bit process has "\Processor(n)" only for
-'n < 32; "\Processor Information(group,n)" has them all (measured, WORKPLAN T10.1).
+'n < 32; "\Processor Information(node,index)" has them all (measured, WORKPLAN T10.1). Its instances are named by
+'NUMA node and the index within that node, not by group and number (Windows' description of the counter set;
+'measured, WORKPLAN T11.1). Slots that need it come from GetCPUSetInfo, which finds both.
 Public Function GetCPUCounterPath(Slot As Long) As String
   If (CPUInfo.Groups > 1 Or CPUInfo.SlotNumber(Slot) > 31) Then
-    GetCPUCounterPath = "\Processor Information(" & CStr(CPUInfo.SlotGroup(Slot)) & "," & CStr(CPUInfo.SlotNumber(Slot)) & ")\% Processor Time"
+    GetCPUCounterPath = "\Processor Information(" & CStr(CPUInfo.SlotNode(Slot)) & "," & CStr(CPUInfo.SlotNodeIndex(Slot)) & ")\% Processor Time"
   Else
     GetCPUCounterPath = "\Processor(" & CStr(CPUInfo.SlotNumber(Slot)) & ")\% Processor Time"
   End If

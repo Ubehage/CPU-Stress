@@ -1,4 +1,4 @@
-# CPU-Stress Tool (1.5.3)
+# CPU-Stress Tool (1.5.4)
 
 A small and portable CPU stress tool with full user-control over each logical processor.
 
@@ -66,6 +66,9 @@ loop:                        ; runs again and again
     - Systems with active thermal monitoring
 
 ## Recent changes:  
+(1.5.4):  
+- Fixed: on computers with more than 32 logical processors and several NUMA nodes, the bars of some processors showed no load.
+  
 (1.5.3):  
 - Fixed: processors 33 and up were never used on computers with more than 32 logical processors.
 - Fixed: a stress process could run on another processor than its own.
